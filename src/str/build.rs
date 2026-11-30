@@ -309,6 +309,7 @@ fn main() -> Result<()> {
         "__EntryPoint",
         "__FILE__",
         "__FUNCTION__",
+        "__MockClass",
         "__Override",
         "__PHP_Incomplete_Class",
         "__Sealed",

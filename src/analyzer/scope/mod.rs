@@ -131,6 +131,9 @@ pub struct BlockContext {
     /// Whether or not we're inside an assignment operator (i.e. +=, -=, *=, /=, %=, etc)
     pub inside_assignment_op: bool,
 
+    /// The span of the `$x + 1` that `$x++` (or `$x--`) is analysed as.
+    pub increment_binop_offsets: Option<(u32, u32)>,
+
     pub inside_awaitall: bool,
 
     /**
@@ -215,6 +218,7 @@ impl BlockContext {
             inside_throw: false,
             inside_assignment: false,
             inside_assignment_op: false,
+            increment_binop_offsets: None,
             inside_awaitall: false,
             inside_loop_exprs: false,
             inside_await: false,

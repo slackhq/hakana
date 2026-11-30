@@ -118,27 +118,25 @@ pub(crate) fn analyze(
     }
 
     if let Some(classlike_info) = codebase.classlike_infos.get(xhp_class_name) {
+        // Every attribute the class has, whether declared, inherited from a parent or
+        // imported with `attribute :other:element;`.
         let mut required_attributes = classlike_info
-            .properties
+            .declaring_property_ids
             .iter()
-            .filter(|p| matches!(p.1.kind, PropertyKind::XhpAttribute { is_required: true }))
-            .map(|p| p.0)
+            .filter(|(property_name, declaring_class)| {
+                codebase
+                    .classlike_infos
+                    .get(*declaring_class)
+                    .and_then(|declaring_info| declaring_info.properties.get(*property_name))
+                    .is_some_and(|property| {
+                        matches!(
+                            property.kind,
+                            PropertyKind::XhpAttribute { is_required: true }
+                        )
+                    })
+            })
+            .map(|(property_name, _)| property_name)
             .collect::<FxHashSet<_>>();
-
-        for classlike_parent_id in &classlike_info.all_parent_classes {
-            if let Some(parent_classlike_info) = codebase.classlike_infos.get(classlike_parent_id) {
-                required_attributes.extend(
-                    parent_classlike_info
-                        .properties
-                        .iter()
-                        .filter(|p| {
-                            matches!(p.1.kind, PropertyKind::XhpAttribute { is_required: true })
-                        })
-                        .map(|p| p.0)
-                        .collect::<FxHashSet<_>>(),
-                );
-            }
-        }
 
         required_attributes.retain(|attr| !used_attributes.contains(attr));
 

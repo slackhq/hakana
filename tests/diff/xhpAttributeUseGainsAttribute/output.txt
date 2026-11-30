@@ -1,0 +1,2 @@
+ERROR: UnusedInheritedMethod - input.hack:7:27 - Unused inherited method wrapper_element::stringifyAsync
+ERROR: UnusedInheritedMethod - used.hack:7:27 - Unused inherited method used_element::stringifyAsync

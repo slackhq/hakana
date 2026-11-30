@@ -146,7 +146,12 @@ impl<'a> ClassLikeAnalyzer<'a> {
             analysis_data.issue_filter = Some(issue_filter.clone());
         }
 
+        // A <<__MockClass>> may extend a final class
         if stmt.kind.is_cclass()
+            && !classlike_storage
+                .attributes
+                .iter()
+                .any(|attribute| attribute.name == StrId::MOCK_CLASS)
             && classlike_storage
                 .direct_parent_class
                 .map(|parent_class_name| {

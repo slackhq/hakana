@@ -1,0 +1,3 @@
+ERROR: InvalidPropertyAssignmentValue - input.hack:40:3 - Property $migration with declared type shape-from(row_t), cannot be assigned type shape('a' => string(not an int), 'b' => string(b))
+ERROR: InvalidPropertyAssignmentValue - input.hack:46:3 - Property $args with declared type shape-from(args_t), cannot be assigned type shape-from(args_t)
+ERROR: InvalidPropertyAssignmentValue - input.hack:57:3 - Property $migration with declared type T2:GenericStep, cannot be assigned type shape-from(row_t)

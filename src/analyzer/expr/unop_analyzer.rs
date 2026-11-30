@@ -73,6 +73,9 @@ pub(crate) fn analyze<'ast>(
         | hakana_parser::aast::Uop::Upincr
         | hakana_parser::aast::Uop::Updecr => {
             context.inside_assignment_op = true;
+            let previous_increment_offsets = context
+                .increment_binop_offsets
+                .replace((pos.start_offset() as u32, pos.end_offset() as u32));
             let analyzed_ok = expression_analyzer::analyze(
                 statements_analyzer,
                 &aast::Expr(
@@ -101,6 +104,7 @@ pub(crate) fn analyze<'ast>(
                 true,
             );
             context.inside_assignment_op = false;
+            context.increment_binop_offsets = previous_increment_offsets;
 
             return analyzed_ok;
         }

@@ -1,0 +1,4 @@
+ERROR: NonExistentProperty - input.hack:27:16 - Cannot access undefined property Child::$count
+ERROR: MixedAnyReturnStatement - input.hack:27:16 - Could not infer a proper return type — saw any
+ERROR: NonExistentProperty - input.hack:33:16 - Cannot access undefined property Child::$count
+ERROR: MixedAnyReturnStatement - input.hack:33:16 - Could not infer a proper return type — saw any

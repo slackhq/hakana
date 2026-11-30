@@ -13,7 +13,7 @@ use hakana_code_info::{
     ttype::{
         add_optional_union_type,
         comparison::{type_comparison_result::TypeComparisonResult, union_type_comparator},
-        get_mixed_any,
+        get_mixed_any, get_named_object,
         type_expander::{self, StaticClassType, TypeExpansionOptions},
     },
     var_name::VarName,
@@ -29,7 +29,7 @@ use crate::{
         call::argument_analyzer::get_removed_taints_in_comments,
         expression_identifier,
         fetch::atomic_property_fetch_analyzer::{
-            get_nodes_for_property_fetch, localize_property_type,
+            get_nodes_for_property_fetch, is_undeclared_magic_property, localize_property_type,
         },
     },
     function_analysis_data::{FunctionAnalysisData, TypeVariableBounds},
@@ -336,6 +336,20 @@ pub(crate) fn analyze_regular_assignment(
                 continue;
             }
 
+            if let (TAtomic::TNamedObject(TNamedObject { name, .. }), aast::Expr_::Id(id)) =
+                (lhs_type_part, &expr.1.2)
+            {
+                if is_undeclared_magic_property(statements_analyzer, name, id.1) {
+                    // reading it back gives a SimpleXMLElement, whatever was assigned
+                    context_type = Some(add_optional_union_type(
+                        get_named_object(*name, None),
+                        context_type.as_ref(),
+                        codebase,
+                    ));
+                    continue;
+                }
+            }
+
             let assigned_prop = analyze_atomic_assignment(
                 statements_analyzer,
                 expr,
@@ -450,6 +464,12 @@ pub(crate) fn analyze_atomic_assignment(
     } else {
         return None;
     };
+
+    let fq_class_name = codebase.get_property_lookup_class(
+        fq_class_name,
+        &prop_name,
+        context.function_context.calling_class,
+    );
 
     let property_id = (fq_class_name, prop_name);
 
@@ -572,15 +592,22 @@ pub(crate) fn analyze_atomic_assignment(
                 get_mixed_any()
             };
 
-        if let TAtomic::TNamedObject(TNamedObject {
-            type_params: Some(lhs_type_params),
-            ..
-        }) = lhs_type_part
+        // Like property fetches: a property declared on a generic ancestor is
+        // instantiated with the extends-clause type arguments, even when the
+        // object itself (e.g. `$this` in a non-generic subclass) has no type params.
+        if !declaring_classlike_storage.template_types.is_empty()
+            && let TAtomic::TNamedObject(TNamedObject { type_params, .. }) = lhs_type_part
         {
             class_property_type = localize_property_type(
                 statements_analyzer,
                 class_property_type,
-                lhs_type_params,
+                type_params.as_ref().unwrap_or(
+                    &declaring_classlike_storage
+                        .template_types
+                        .iter()
+                        .map(|(_, type_map)| (*type_map[0].1).clone())
+                        .collect::<Vec<_>>(),
+                ),
                 codebase.classlike_infos.get(&fq_class_name).unwrap(),
                 declaring_classlike_storage,
                 analysis_data,

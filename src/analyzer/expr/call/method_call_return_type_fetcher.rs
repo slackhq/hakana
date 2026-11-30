@@ -57,9 +57,11 @@ pub(crate) fn fetch(
         .map(|info| &info.where_constraints)
         .filter(|c| !c.is_empty());
 
-    let mut return_type_candidate = if let Some(return_type) =
-        get_special_method_return(method_id, statements_analyzer.interner)
-    {
+    let mut return_type_candidate = if let Some(return_type) = get_special_method_return(
+        method_id,
+        functionlike_storage,
+        statements_analyzer.interner,
+    ) {
         return_type
     } else {
         functionlike_storage.return_type.clone().unwrap_or(
@@ -164,7 +166,11 @@ pub(crate) fn fetch(
     )
 }
 
-fn get_special_method_return(method_id: &MethodIdentifier, interner: &Interner) -> Option<TUnion> {
+fn get_special_method_return(
+    method_id: &MethodIdentifier,
+    functionlike_storage: &FunctionLikeInfo,
+    interner: &Interner,
+) -> Option<TUnion> {
     match method_id.0 {
         StrId::DATE_TIME | StrId::DATE_TIME_IMMUTABLE => {
             if interner.lookup(&method_id.1) == "createFromFormat" {
@@ -199,16 +205,24 @@ fn get_special_method_return(method_id: &MethodIdentifier, interner: &Interner) 
         StrId::DOMNAMED_NODE_MAP => {
             let method_name = interner.lookup(&method_id.1);
             if matches!(method_name, "item" | "getNamedItem") {
-                return Some(TUnion::new(vec![
-                    TAtomic::TNamedObject(TNamedObject {
-                        name: StrId::DOMNODE,
-                        type_params: None,
-                        is_this: false,
-                        remapped_params: false,
-                    }),
-                    TAtomic::TFalse,
-                    TAtomic::TNull,
-                ]));
+                // The hhi declares these as returning `Tnode`, but at runtime they
+                // return null when there is no such item (and false if the DOM
+                // object cannot be created). Keep the declared `Tnode` so that it
+                // is resolved against the map's type argument (e.g. `DOMAttr` for
+                // `DOMNode::$attributes`), and add the missing null/false.
+                let mut return_type =
+                    functionlike_storage.return_type.clone().unwrap_or_else(|| {
+                        TUnion::new(vec![TAtomic::TNamedObject(TNamedObject {
+                            name: StrId::DOMNODE,
+                            type_params: None,
+                            is_this: false,
+                            remapped_params: false,
+                        })])
+                    });
+                return_type.types.push(TAtomic::TFalse);
+                return_type.types.push(TAtomic::TNull);
+                return_type.ignore_falsable_issues = true;
+                return Some(return_type);
             }
         }
         StrId::SIMPLE_XML_ELEMENT => match interner.lookup(&method_id.1) {

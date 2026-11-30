@@ -1,0 +1,3 @@
+ERROR: MixedAnyArrayAccess - input.hack:3:12 - Unsafe array access on value with type any
+ERROR: MixedAnyArrayAccess - input.hack:3:12 - Unsafe array access on value with type any
+ERROR: MixedAnyArrayAccess - input.hack:7:12 - Unsafe array access on value with type any

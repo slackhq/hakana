@@ -2237,3 +2237,51 @@ pub fn get_relevant_bounds(lower_bounds: &[TemplateBound]) -> Vec<&TemplateBound
 
     applicable_bounds
 }
+
+/// The type a value of a subclass of `HH\Awaitable` (`HH\SleepWaitHandle`,
+/// `HH\ConditionWaitHandle<T>`, ...) resolves to when awaited — the type
+/// argument it passes to `Awaitable<T>`.
+pub fn get_awaitable_value_type(
+    codebase: &CodebaseInfo,
+    file_path: &FilePath,
+    input_type_part: &TAtomic,
+) -> Option<TUnion> {
+    let TAtomic::TNamedObject(TNamedObject {
+        name, type_params, ..
+    }) = input_type_part
+    else {
+        return None;
+    };
+
+    if *name == StrId::AWAITABLE {
+        return type_params
+            .as_ref()
+            .and_then(|params| params.first().cloned());
+    }
+
+    let class_storage = codebase.classlike_infos.get(name)?;
+
+    if !class_storage.all_parent_classes.contains(&StrId::AWAITABLE) {
+        return None;
+    }
+
+    if type_params.is_some() {
+        return get_mapped_generic_type_params(
+            codebase,
+            &None,
+            file_path,
+            input_type_part,
+            &StrId::AWAITABLE,
+            false,
+        )
+        .into_iter()
+        .next()
+        .map(|(_, param)| param);
+    }
+
+    class_storage
+        .template_extended_params
+        .get(&StrId::AWAITABLE)
+        .and_then(|params| params.values().next())
+        .map(|param| (**param).clone())
+}

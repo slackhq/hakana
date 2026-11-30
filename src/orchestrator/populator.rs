@@ -7,6 +7,7 @@ use hakana_code_info::codebase_info::symbols::SymbolKind;
 use hakana_code_info::codebase_info::{CodebaseInfo, Symbols};
 use hakana_code_info::functionlike_info::FunctionLikeInfo;
 use hakana_code_info::member_visibility::MemberVisibility;
+use hakana_code_info::property_info::PropertyKind;
 use hakana_code_info::symbol_references::{ReferenceSource, SymbolReferences};
 use hakana_code_info::t_atomic::{TAtomic, TGenericParam, populate_atomic_type};
 use hakana_code_info::t_union::{TUnion, populate_union_type};
@@ -451,6 +452,16 @@ fn populate_classlike_storage(
         );
     }
 
+    for xhp_attribute_use in &storage.xhp_attribute_uses.clone() {
+        populate_xhp_attributes_from_attribute_use(
+            &mut storage,
+            codebase,
+            xhp_attribute_use,
+            symbol_references,
+            safe_symbols,
+        );
+    }
+
     for direct_parent_interface in &storage.direct_parent_interfaces.clone() {
         populate_interface_data_from_parent_interface(
             &mut storage,
@@ -676,6 +687,57 @@ fn populate_data_from_parent_classlike(
     }
 
     // todo update parent storage dependent classlikes maybe?
+}
+
+/// `attribute :other:element;` makes every attribute of that class, including those it
+/// inherits or itself imports, an attribute of this class. Attributes this class declares
+/// itself, or inherits from its parents, take precedence.
+fn populate_xhp_attributes_from_attribute_use(
+    storage: &mut ClassLikeInfo,
+    codebase: &mut CodebaseInfo,
+    used_class: &StrId,
+    symbol_references: &mut SymbolReferences,
+    safe_symbols: &FxHashSet<StrId>,
+) {
+    populate_classlike_storage(used_class, codebase, symbol_references, safe_symbols);
+    symbol_references.add_symbol_reference_to_symbol(storage.name, *used_class, true);
+
+    let Some(used_storage) = codebase.classlike_infos.get(used_class) else {
+        storage.invalid_dependencies.push(*used_class);
+        return;
+    };
+
+    for (property_name, declaring_classlike) in &used_storage.declaring_property_ids {
+        if storage.declaring_property_ids.contains_key(property_name) {
+            continue;
+        }
+
+        let is_xhp_attribute = codebase
+            .classlike_infos
+            .get(declaring_classlike)
+            .and_then(|declaring_storage| declaring_storage.properties.get(property_name))
+            .is_some_and(|property| matches!(property.kind, PropertyKind::XhpAttribute { .. }));
+
+        if !is_xhp_attribute {
+            continue;
+        }
+
+        storage
+            .declaring_property_ids
+            .insert(*property_name, *declaring_classlike);
+        storage
+            .appearing_property_ids
+            .entry(*property_name)
+            .or_insert(*declaring_classlike);
+        storage
+            .inheritable_property_ids
+            .entry(*property_name)
+            .or_insert(*declaring_classlike);
+    }
+
+    storage
+        .invalid_dependencies
+        .extend(used_storage.invalid_dependencies.clone());
 }
 
 fn populate_data_from_included_enum(

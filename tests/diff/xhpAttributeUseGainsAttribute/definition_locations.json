@@ -1,0 +1,50 @@
+[
+  {
+    "end_offset": 81,
+    "file": "used.hack",
+    "name": "Facebook\\XHP\\Core\\primitive",
+    "start_offset": 70
+  },
+  {
+    "end_offset": 90,
+    "file": "input.hack",
+    "name": "Facebook\\XHP\\Core\\primitive",
+    "start_offset": 79
+  },
+  {
+    "end_offset": 223,
+    "file": "input.hack",
+    "name": "used_element:::second",
+    "start_offset": 216
+  },
+  {
+    "end_offset": 227,
+    "file": "used.hack",
+    "name": "used_element:::first",
+    "start_offset": 221
+  },
+  {
+    "end_offset": 324,
+    "file": "input.hack",
+    "name": "wrapper_element",
+    "start_offset": 309
+  },
+  {
+    "end_offset": 330,
+    "file": "input.hack",
+    "name": "wrapper_element:::first",
+    "start_offset": 325
+  },
+  {
+    "end_offset": 341,
+    "file": "input.hack",
+    "name": "wrapper_element:::second",
+    "start_offset": 335
+  },
+  {
+    "end_offset": 364,
+    "file": "input.hack",
+    "name": "Facebook\\XHP\\Core\\primitive::toStringAsync",
+    "start_offset": 351
+  }
+]

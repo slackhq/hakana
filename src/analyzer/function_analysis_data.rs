@@ -106,6 +106,9 @@ pub struct FunctionAnalysisData {
     pub case_scopes: Vec<CaseScope>,
     pub issues_to_emit: Vec<Issue>,
     pub inferred_return_types: Vec<TUnion>,
+    /// Whether the body contains a `return;` (which is not recorded in
+    /// `inferred_return_types`).
+    pub has_bare_return: bool,
     /// Whether part of the body was not analysed, so that what it would do,
     /// or return, is not known: a statement the analysis considers
     /// unreachable (other than a `break`, `continue` or bare `return`), or
@@ -179,6 +182,7 @@ impl FunctionAnalysisData {
             case_scopes: Vec::new(),
             issues_to_emit: Vec::new(),
             inferred_return_types: Vec::new(),
+            has_bare_return: false,
             has_unanalysed_code: false,
             closure_return_types: FxHashMap::default(),
             shape_field_positions: FxHashMap::default(),

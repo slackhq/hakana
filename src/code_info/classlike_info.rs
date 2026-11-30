@@ -93,6 +93,10 @@ pub struct ClassLikeInfo {
     #[cfg_attr(feature = "memory-profile", allocative(visit = hakana_str::memory_profile::hash_set))]
     pub inherited_traits: FxHashSet<StrId>,
 
+    /// XHP classes named in an attribute-use clause (`attribute :foo:bar;`), whose
+    /// attributes (own and inherited) become attributes of this class.
+    pub xhp_attribute_uses: Vec<StrId>,
+
     pub immutable: bool,
 
     pub specialize_instance: bool,
@@ -286,6 +290,7 @@ impl ClassLikeInfo {
             template_types: vec![],
             used_traits: FxHashSet::default(),
             inherited_traits: FxHashSet::default(),
+            xhp_attribute_uses: vec![],
             name,
             type_constants: FxHashMap::default(),
             user_defined: false,

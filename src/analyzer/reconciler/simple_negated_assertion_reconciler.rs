@@ -1263,9 +1263,49 @@ pub(crate) fn subtract_null(
 
                 did_remove_type = true;
             }
-            TAtomic::TTypeVariable { .. } => {
+            TAtomic::TTypeVariable { ref name } => {
                 did_remove_type = true;
-                acceptable_types.push(atomic);
+
+                // A variable solved from its lower bounds would bring back the
+                // null this removes (`new Ref(null)` later assigned a value), so
+                // narrow its current solution instead, when that has a nonnull part.
+                let resolved = if analysis_data.type_variable_bounds.contains_key(name) {
+                    let resolved = hakana_code_info::ttype::type_variable::resolve(
+                        &wrap_atomic(atomic.clone()),
+                        &analysis_data.type_variable_bounds,
+                        statements_analyzer.codebase,
+                    );
+
+                    if resolved.is_nullable()
+                        && !resolved.is_null()
+                        && !hakana_code_info::ttype::type_variable::contains(&resolved)
+                    {
+                        Some(resolved)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                if let Some(resolved) = resolved {
+                    acceptable_types.extend(
+                        subtract_null(
+                            assertion,
+                            &resolved,
+                            None,
+                            false,
+                            analysis_data,
+                            statements_analyzer,
+                            None,
+                            calling_functionlike_id,
+                            suppressed_issues,
+                        )
+                        .types,
+                    );
+                } else {
+                    acceptable_types.push(atomic);
+                }
             }
             TAtomic::TMixed => {
                 did_remove_type = true;

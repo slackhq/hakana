@@ -1,0 +1,1 @@
+ERROR: InvalidPropertyAssignmentValue - input.hack:20:5 - Spy::$f with declared type ?(function(): int), cannot be assigned type (function(): void)

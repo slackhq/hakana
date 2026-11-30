@@ -7,6 +7,7 @@ use crate::stmt_analyzer::AnalysisError;
 use hakana_code_info::EFFECT_IMPURE;
 use hakana_code_info::issue::{Issue, IssueKind};
 use hakana_code_info::t_atomic::TAtomic;
+use hakana_code_info::ttype::template::standin_type_replacer;
 use hakana_code_info::ttype::{extend_dataflow_uniquely, get_mixed_any, wrap_atomic};
 use hakana_parser::aast;
 use std::rc::Rc;
@@ -76,6 +77,16 @@ pub(crate) fn analyze(
                 &mut awaited_stmt_type.parent_nodes,
                 inside_type.parent_nodes,
             );
+            new_types.extend(inside_type.types);
+            analysis_data.expr_effects.insert(
+                (expr.1.start_offset() as u32, expr.1.end_offset() as u32),
+                EFFECT_IMPURE,
+            );
+        } else if let Some(inside_type) = standin_type_replacer::get_awaitable_value_type(
+            statements_analyzer.codebase,
+            statements_analyzer.get_file_path(),
+            &atomic_type,
+        ) {
             new_types.extend(inside_type.types);
             analysis_data.expr_effects.insert(
                 (expr.1.start_offset() as u32, expr.1.end_offset() as u32),

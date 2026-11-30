@@ -1,0 +1,8 @@
+ERROR: PossiblyNullArrayAccess - input.hack:4:12 - Unsafe array access on null
+ERROR: PossiblyUndefinedStringArrayOffset - input.hack:4:12 - Fetch on dict<string, string> using possibly-undefined key 'k'
+ERROR: PossiblyNullArrayAccess - input.hack:8:12 - Unsafe array access on null
+ERROR: PossiblyUndefinedStringArrayOffset - input.hack:8:12 - Fetch on dict<string, string> using possibly-undefined key 'drive'
+ERROR: PossiblyNullArrayAccess - input.hack:12:18 - Unsafe array access on null
+ERROR: PossiblyUndefinedStringArrayOffset - input.hack:12:18 - Fetch on dict<string, string> using possibly-undefined key 'k'
+ERROR: PossiblyNullArrayAccess - input.hack:16:50 - Unsafe array access on null
+ERROR: PossiblyNullArrayAccess - input.hack:16:61 - Unsafe array access on null

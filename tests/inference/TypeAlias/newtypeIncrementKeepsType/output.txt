@@ -1,0 +1,1 @@
+ERROR: InvalidPropertyAssignmentValue - input.hack:21:9 - Property $next with declared type newtype-alias(seq_t), cannot be assigned type int

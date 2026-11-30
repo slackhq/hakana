@@ -384,6 +384,23 @@ pub(crate) fn analyze<'expr: 'tast, 'tast>(
         type_combiner::combine(results, statements_analyzer.codebase, false)
     });
 
+    // As in hh, `$x++` and `$x--` keep the type of `$x`, so a counter typed
+    // with a newtype over int stays that newtype.
+    let result_type = if context.increment_binop_offsets
+        == Some((stmt_pos.start_offset() as u32, stmt_pos.end_offset() as u32))
+        && !e1_type.types.is_empty()
+        && e1_type
+            .types
+            .iter()
+            .all(|atomic| matches!(atomic, TAtomic::TTypeAlias { newtype: true, .. }))
+    {
+        let mut operand_type = (*e1_type).clone();
+        operand_type.parent_nodes = vec![];
+        operand_type
+    } else {
+        result_type
+    };
+
     assign_arithmetic_type(
         statements_analyzer,
         analysis_data,

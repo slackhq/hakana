@@ -3,6 +3,7 @@ use crate::data_flow::graph::{DataFlowGraph, GraphKind};
 use crate::t_atomic::{DictKey, TDict, TGenericParam, TNamedObject, TVec};
 use crate::ttype::{
     get_arrayish_params, get_value_param,
+    template::standin_type_replacer,
     type_expander::{self, TypeExpansionOptions},
     wrap_atomic,
 };
@@ -406,6 +407,29 @@ pub fn is_contained_by(
             codebase,
             file_path,
             input_value,
+            container_value,
+            false,
+            input_value.ignore_falsable_issues,
+            inside_assertion,
+            atomic_comparison_result,
+        );
+    }
+
+    // a wait handle class (`SleepWaitHandle`, `ConditionWaitHandle<T>`, ...) is an Awaitable
+    if let TAtomic::TAwaitable {
+        value: container_value,
+    } = container_type_part
+        && let Some(input_value) =
+            standin_type_replacer::get_awaitable_value_type(codebase, file_path, input_type_part)
+    {
+        if input_value.is_null() && container_value.is_void() {
+            return true;
+        }
+
+        return union_type_comparator::is_contained_by(
+            codebase,
+            file_path,
+            &input_value,
             container_value,
             false,
             input_value.ignore_falsable_issues,

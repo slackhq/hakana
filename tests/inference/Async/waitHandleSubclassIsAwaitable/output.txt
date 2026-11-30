@@ -1,0 +1,1 @@
+ERROR: InvalidReturnStatement - input.hack:19:12 - The type HH\ConditionWaitHandle<int> does not match the declared return type Awaitable<string> for bad_condition

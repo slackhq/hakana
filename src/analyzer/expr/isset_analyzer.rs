@@ -13,9 +13,12 @@ pub(crate) fn analyze(
     analysis_data: &mut FunctionAnalysisData,
     context: &mut BlockContext,
 ) -> Result<(), AnalysisError> {
+    let was_inside_isset = context.inside_isset;
     context.inside_isset = true;
-    expression_analyzer::analyze(statements_analyzer, expr, analysis_data, context, true)?;
-    context.inside_isset = false;
+    let result =
+        expression_analyzer::analyze(statements_analyzer, expr, analysis_data, context, true);
+    context.inside_isset = was_inside_isset;
+    result?;
     analysis_data.copy_effects(expr.pos(), pos);
 
     analysis_data.set_expr_type(pos, get_bool());

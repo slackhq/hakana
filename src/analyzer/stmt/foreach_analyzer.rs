@@ -556,16 +556,24 @@ fn check_iterator_type(
                         Some(&get_arraykey(true)),
                         codebase,
                     ));
-                    value_type = Some(TUnion::new(vec![
-                        TAtomic::TNamedObject(TNamedObject {
+                    // Iterating yields `Tnode`, or null/false at runtime (see
+                    // DOMNamedNodeMap::item()).
+                    let mut item_type = type_params.first().cloned().unwrap_or_else(|| {
+                        TUnion::new(vec![TAtomic::TNamedObject(TNamedObject {
                             name: StrId::DOMNODE,
                             type_params: None,
                             is_this: false,
                             remapped_params: false,
-                        }),
-                        TAtomic::TFalse,
-                        TAtomic::TNull,
-                    ]));
+                        })])
+                    });
+                    item_type.types.push(TAtomic::TFalse);
+                    item_type.types.push(TAtomic::TNull);
+                    item_type.ignore_falsable_issues = true;
+                    value_type = Some(combine_optional_union_types(
+                        value_type.as_ref(),
+                        Some(&item_type),
+                        codebase,
+                    ));
                 }
                 _ => {
                     let Some(classlike_storage) = codebase.classlike_infos.get(name) else {

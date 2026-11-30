@@ -4,6 +4,7 @@ use crate::scope::BlockContext;
 use crate::scope_analyzer::ScopeAnalyzer;
 use crate::statements_analyzer::StatementsAnalyzer;
 
+use crate::expr::expression_identifier;
 use crate::expression_analyzer;
 use crate::function_analysis_data::FunctionAnalysisData;
 use crate::stmt_analyzer::AnalysisError;
@@ -93,6 +94,36 @@ pub(crate) fn analyze<'ast, 'expr>(
         }
     }
 
+    // A fetch with no identifier (`$x["a.$b"]`, `$x[\SOME_CONST]`, `null[$k]`) gives
+    // the `isset` in the ternary below nothing to narrow, so its then-branch would
+    // see the unnarrowed base. Evaluate such a fetch in isset mode instead.
+    let root_is_computed = matches!(
+        root_expr.2,
+        aast::Expr_::Call(..)
+            | aast::Expr_::Cast(..)
+            | aast::Expr_::Eif(..)
+            | aast::Expr_::Binop(..)
+            | aast::Expr_::As(..)
+            | aast::Expr_::ClassConst(..)
+            | aast::Expr_::Pipe(..)
+            | aast::Expr_::Await(..)
+            | aast::Expr_::Delay(..)
+    );
+
+    if has_array_access
+        && !has_arrayget_key
+        && !root_is_computed
+        && expression_identifier::get_var_id(
+            left,
+            context.function_context.calling_class,
+            statements_analyzer.file_analyzer.resolved_names,
+            Some((statements_analyzer.codebase, statements_analyzer.interner)),
+        )
+        .is_none()
+    {
+        has_arrayget_key = true;
+    }
+
     let mut replacement_left = None;
 
     if has_arrayget_key {
@@ -124,18 +155,7 @@ pub(crate) fn analyze<'ast, 'expr>(
             None
         };
 
-        if matches!(
-            root_expr.2,
-            aast::Expr_::Call(..)
-                | aast::Expr_::Cast(..)
-                | aast::Expr_::Eif(..)
-                | aast::Expr_::Binop(..)
-                | aast::Expr_::As(..)
-                | aast::Expr_::ClassConst(..)
-                | aast::Expr_::Pipe(..)
-                | aast::Expr_::Await(..)
-                | aast::Expr_::Delay(..)
-        ) {
+        if root_is_computed {
             replacement_left = Some(get_left_expr(
                 context,
                 statements_analyzer,
@@ -255,6 +275,16 @@ fn get_left_expr<'ast>(
     };
 
     let root_expr_var_id = format!("$tmp_coalesce_var {}", left.pos().start_offset());
+
+    // The `isset` on the temporary cannot narrow a type variable, so the fetches
+    // in the ternary's then-branch would see the nulls among its bounds.
+    if hakana_code_info::ttype::type_variable::contains(&condition_type) {
+        condition_type = Rc::new(hakana_code_info::ttype::type_variable::resolve(
+            &condition_type,
+            &analysis_data.type_variable_bounds,
+            statements_analyzer.codebase,
+        ));
+    }
 
     if make_nullable && !condition_type.is_nullable_mixed() {
         condition_type = Rc::new(add_union_type(

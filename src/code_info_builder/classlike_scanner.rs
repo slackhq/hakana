@@ -546,6 +546,19 @@ pub(crate) fn scan(
         }
     }
 
+    // `attribute :other:element;` imports every attribute of that class, so the set of
+    // classes named there is part of this class's signature.
+    for xhp_attr_use in classlike_node.xhp_attr_uses.iter() {
+        if let hakana_parser::aast::Hint_::Happly(name, _) = xhp_attr_use.1
+            && let Some(used_name) = resolved_names.get(&(name.0.start_offset() as u32))
+        {
+            storage.xhp_attribute_uses.push(*used_name);
+
+            signature_hash =
+                signature_hash.wrapping_add(xxhash_rust::xxh3::xxh3_64(&used_name.0.to_le_bytes()));
+        }
+    }
+
     for xhp_attribute in classlike_node.xhp_attrs.iter() {
         if let Some(r) = xhp_attribute.2 {
             // required attributes are _essentially_ part of the

@@ -1,0 +1,3 @@
+ERROR: NonExistentXhpAttribute - input.hack:45:19 - XHP attribute :not-an-attribute is not defined on base_field
+ERROR: MissingRequiredXhpAttribute - input.hack:46:7 - XHP class labelled_field is missing a required attribute: label
+ERROR: MissingRequiredXhpAttribute - input.hack:47:7 - XHP class field_wrapper is missing a required attribute: label

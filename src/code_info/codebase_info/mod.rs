@@ -372,6 +372,29 @@ impl CodebaseInfo {
         }
     }
 
+    /// The class whose property list to consult for `$obj->prop` where `$obj` is a
+    /// `classlike_name`. Private properties are not inherited, but code in the
+    /// declaring class may access them on an instance of a subclass, so in that
+    /// case the calling class is returned.
+    pub fn get_property_lookup_class(
+        &self,
+        classlike_name: StrId,
+        property_name: &StrId,
+        calling_class: Option<StrId>,
+    ) -> StrId {
+        if let Some(calling_class) = calling_class
+            && calling_class != classlike_name
+            && !self.property_exists(&classlike_name, property_name)
+            && self.class_extends_or_implements(&classlike_name, &calling_class)
+            && self.get_declaring_class_for_property(&calling_class, property_name)
+                == Some(calling_class)
+        {
+            return calling_class;
+        }
+
+        classlike_name
+    }
+
     pub fn get_declaring_class_for_property(
         &self,
         fq_class_name: &StrId,

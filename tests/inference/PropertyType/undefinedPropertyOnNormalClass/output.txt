@@ -1,0 +1,5 @@
+ERROR: NonExistentProperty - input.hack:6:8 - Cannot access undefined property A::$missing
+ERROR: MixedAnyArgument - input.hack:6:8 - Argument 1 of echo expects ?scalar, any provided
+ERROR: NonExistentProperty - input.hack:7:7 - Undefined property A::$other
+ERROR: NonExistentProperty - input.hack:8:8 - Cannot access undefined property DOMAttr::$missing
+ERROR: MixedAnyArgument - input.hack:8:8 - Argument 1 of echo expects ?scalar, any provided

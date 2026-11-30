@@ -9,7 +9,7 @@ use hakana_code_info::issue::{Issue, IssueKind};
 use hakana_code_info::t_atomic::{TGenericParam, TNamedObject};
 use hakana_code_info::ttype::type_expander::TypeExpansionOptions;
 use hakana_code_info::ttype::{
-    add_optional_union_type, get_mixed_any,
+    add_optional_union_type, get_mixed_any, get_named_object,
     template::{TemplateResult, inferred_type_replacer},
     type_expander::{self, StaticClassType},
 };
@@ -75,6 +75,20 @@ pub(crate) fn analyze(
         }
     };
 
+    if is_undeclared_magic_property(statements_analyzer, &classlike_name, prop_name) {
+        // SimpleXMLElement exposes child elements and attributes as properties
+        analysis_data.set_expr_type(
+            pos,
+            add_optional_union_type(
+                get_named_object(classlike_name, None),
+                analysis_data.get_expr_type(pos),
+                codebase,
+            ),
+        );
+
+        return Ok(());
+    }
+
     let prop_name = if let Some(prop_name) = statements_analyzer.interner.get(prop_name) {
         prop_name
     } else {
@@ -95,6 +109,12 @@ pub(crate) fn analyze(
 
         return Ok(());
     };
+
+    let classlike_name = codebase.get_property_lookup_class(
+        classlike_name,
+        &prop_name,
+        context.function_context.calling_class,
+    );
 
     if !codebase.property_exists(&classlike_name, &prop_name) {
         analysis_data.maybe_add_issue(
@@ -216,6 +236,23 @@ pub(crate) fn analyze(
     );
 
     Ok(())
+}
+
+/// Classes whose undeclared properties are resolved at runtime (SimpleXMLElement
+/// maps them to child elements and attributes).
+pub(crate) fn is_undeclared_magic_property(
+    statements_analyzer: &StatementsAnalyzer,
+    classlike_name: &StrId,
+    prop_name: &str,
+) -> bool {
+    let codebase = statements_analyzer.codebase;
+
+    (*classlike_name == StrId::SIMPLE_XML_ELEMENT
+        || codebase.class_or_trait_extends(classlike_name, &StrId::SIMPLE_XML_ELEMENT))
+        && !statements_analyzer
+            .interner
+            .get(prop_name)
+            .is_some_and(|prop_name| codebase.property_exists(classlike_name, &prop_name))
 }
 
 fn get_special_property_type(

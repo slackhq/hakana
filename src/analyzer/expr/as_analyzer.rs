@@ -72,6 +72,7 @@ pub(crate) fn analyze<'ast, 'expr>(
         || matches!(
             root_expr.2,
             aast::Expr_::Call(..)
+                | aast::Expr_::New(..)
                 | aast::Expr_::Cast(..)
                 | aast::Expr_::Eif(..)
                 | aast::Expr_::Binop(..)
@@ -132,7 +133,15 @@ pub(crate) fn analyze<'ast, 'expr>(
         .cloned()
         .unwrap_or(get_mixed_any());
 
-    if ternary_type.is_mixed() {
+    if let aast::Hint_::Happly(id, []) = hint.1
+        && id.1 == "dynamic"
+    {
+        // `$x as dynamic` opts out of checking: the value is used as a dynamic,
+        // whatever its type (`?shape(...) as dynamic` can be indexed).
+        let mut dynamic_type = get_mixed_any();
+        dynamic_type.parent_nodes = ternary_type.parent_nodes;
+        ternary_type = dynamic_type;
+    } else if ternary_type.is_mixed() {
         let codebase = statements_analyzer.codebase;
         let mut hint_type = get_type_from_hint(
             hint.1,

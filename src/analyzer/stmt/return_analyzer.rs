@@ -40,6 +40,10 @@ pub(crate) fn analyze(
 ) -> Result<(), AnalysisError> {
     let return_expr = stmt.1.as_return().unwrap();
 
+    if return_expr.is_none() {
+        analysis_data.has_bare_return = true;
+    }
+
     let interner = statements_analyzer.interner;
 
     let codebase = statements_analyzer.codebase;

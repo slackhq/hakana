@@ -936,12 +936,22 @@ impl<'a> FunctionLikeAnalyzer<'a> {
                         ));
                     }
                 } else {
-                    inferred_return_type = Some(if functionlike_storage.is_async {
-                        wrap_atomic(TAtomic::TAwaitable {
-                            value: Box::new(get_void()),
-                        })
+                    // a closure whose body always throws (or exits) never returns
+                    let fn_return_value = if functionlike_storage.is_closure
+                        && context.has_returned
+                        && !analysis_data.has_bare_return
+                        && analysis_data.inferred_yield_type.is_none()
+                    {
+                        get_nothing()
                     } else {
                         get_void()
+                    };
+                    inferred_return_type = Some(if functionlike_storage.is_async {
+                        wrap_atomic(TAtomic::TAwaitable {
+                            value: Box::new(fn_return_value),
+                        })
+                    } else {
+                        fn_return_value
                     });
                 }
 
