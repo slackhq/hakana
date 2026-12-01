@@ -26,7 +26,6 @@ pub use crate::edit::{Edit as CodeEdit, EditKind, EditSet};
 pub enum Replacement {
     Remove,
     TrimPrecedingWhitespace(u32),
-    TrimPrecedingWhitespaceAndTrailingComma(u32),
     TrimTrailingWhitespace(u32),
     Substitute(String),
 }
@@ -38,9 +37,6 @@ impl Replacement {
             Replacement::Remove => Edit::delete(start, end),
             Replacement::TrimPrecedingWhitespace(line_start) => {
                 Edit::delete_with_preceding_whitespace(start, end, line_start)
-            }
-            Replacement::TrimPrecedingWhitespaceAndTrailingComma(line_start) => {
-                Edit::delete_with_preceding_whitespace_and_trailing_comma(start, end, line_start)
             }
             Replacement::TrimTrailingWhitespace(line_end) => {
                 Edit::delete_with_trailing_whitespace(start, end, line_end)

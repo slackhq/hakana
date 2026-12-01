@@ -101,6 +101,7 @@ pub enum IssueKind {
     OnlyUsedInTests,
     OverlyBroadReturnType,
     ParadoxicalCondition,
+    ParameterOnlyUsedInTests,
     PHPStandardLibrary,
     PossibleMethodCallOnNull,
     PossiblyInvalidArgument,
@@ -249,6 +250,7 @@ impl IssueKind {
                 | Self::UnusedFunction
                 | Self::UnusedReturnValue
                 | Self::UnusedOptionalParameter
+                | Self::ParameterOnlyUsedInTests
                 | Self::UnusedInterface
                 | Self::UnusedPrivateProperty
                 | Self::UnusedPrivateMethod

@@ -1,0 +1,26 @@
+final class A {
+  public function __construct(
+    private string $kept, // the kept one
+  ) {
+    // uses '$removed' only in a comment and a string
+    echo '$removed';
+  }
+
+  public function getKept(): string {
+    return $this->kept;
+  }
+}
+
+final class B {
+  public function __construct(private string $kept) {
+    echo "{$this->kept}";
+  }
+}
+
+<<__EntryPoint>>
+function main(): void {
+  echo (new A(
+    'a', // the name
+  ))->getKept();
+  $_ = new B('b');
+}

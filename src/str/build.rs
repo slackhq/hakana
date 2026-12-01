@@ -304,6 +304,7 @@ fn main() -> Result<()> {
         "Stringish",
         "Throwable",
         "XHPChild",
+        "__ConsistentConstruct",
         "__DIR__",
         "__DynamicallyCallable",
         "__EntryPoint",

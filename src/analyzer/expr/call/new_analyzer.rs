@@ -164,6 +164,16 @@ pub(crate) fn analyze(
 
     let mut result = AtomicMethodCallAnalysisResult::new();
 
+    // Only `new C`, `new self` and `new parent` name the class they instantiate.
+    let names_class = match &expr.0.2 {
+        aast::ClassId_::CIexpr(lhs_expr) => {
+            matches!(lhs_expr.2, aast::Expr_::Id(id) if id.1 != "static")
+        }
+        aast::ClassId_::CIself => true,
+        _ => false,
+    };
+    let dynamic = !names_class || lhs_type.types.len() != 1;
+
     for lhs_type_part in &lhs_type.types {
         analyze_atomic(
             statements_analyzer,
@@ -174,6 +184,7 @@ pub(crate) fn analyze(
             lhs_type_part,
             can_extend
                 || (lhs_is_instance_expr && matches!(lhs_type_part, TAtomic::TNamedObject(_))),
+            dynamic,
             &mut result,
         )?;
     }
@@ -199,6 +210,7 @@ fn analyze_atomic(
     context: &mut BlockContext,
     lhs_type_part: &TAtomic,
     can_extend: bool,
+    dynamic: bool,
     result: &mut AtomicMethodCallAnalysisResult,
 ) -> Result<(), AnalysisError> {
     let mut from_static = false;
@@ -286,6 +298,7 @@ fn analyze_atomic(
         from_static,
         from_classname,
         can_extend,
+        dynamic,
         result,
     )
 }
@@ -305,6 +318,7 @@ fn analyze_named_constructor(
     from_static: bool,
     from_classname: bool,
     can_extend: bool,
+    dynamic: bool,
     result: &mut AtomicMethodCallAnalysisResult,
 ) -> Result<(), AnalysisError> {
     let codebase = statements_analyzer.codebase;
@@ -365,6 +379,16 @@ fn analyze_named_constructor(
     }
 
     let mut generic_type_params = None;
+
+    crate::expr::call_usage::record_constructor_call(
+        statements_analyzer,
+        analysis_data,
+        context,
+        classlike_name,
+        dynamic || from_static || from_classname,
+        expr.2,
+        expr.3,
+    );
 
     let method_name = StrId::CONSTRUCT;
     let method_id = MethodIdentifier(classlike_name, method_name);

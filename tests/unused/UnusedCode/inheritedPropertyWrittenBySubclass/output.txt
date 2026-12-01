@@ -1,0 +1,1 @@
+ERROR: UnusedPublicOrProtectedProperty - input.hack:4:22 - Unused public or protected property Layout::$unused

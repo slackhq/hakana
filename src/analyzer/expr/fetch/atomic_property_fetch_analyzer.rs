@@ -142,7 +142,7 @@ pub(crate) fn analyze(
     } else {
         analysis_data
             .symbol_references
-            .add_reference_to_class_member(
+            .add_reference_to_class_property(
                 &context.function_context,
                 (classlike_name, prop_name),
                 false,
@@ -153,7 +153,7 @@ pub(crate) fn analyze(
 
     analysis_data
         .symbol_references
-        .add_reference_to_class_member(
+        .add_reference_to_class_property(
             &context.function_context,
             (declaring_property_class, prop_name),
             false,

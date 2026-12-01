@@ -503,14 +503,35 @@ pub(crate) fn analyze_atomic_assignment(
         codebase.get_declaring_class_for_property(&fq_class_name, &prop_name);
 
     if let Some(property_storage) = codebase.get_property_storage(&fq_class_name, &prop_name) {
-        if !property_storage.is_promoted {
+        // The parser turns a promoted parameter into an assignment positioned at
+        // the parameter. That one is not a use of the property, but any other
+        // write is: removing the property would leave it dangling.
+        let is_promotion_assignment = property_storage.is_promoted
+            && property_storage.pos.is_some_and(|pos| {
+                pos.file_path == *statements_analyzer.get_file_path()
+                    && pos.start_offset == expr.1.pos().start_offset() as u32
+            });
+        if !is_promotion_assignment {
+            // a write to an inherited property is a use of the declaring class's one
+            let declaring_class = codebase
+                .get_declaring_class_for_property(&fq_class_name, &prop_name)
+                .unwrap_or(fq_class_name);
             analysis_data
                 .symbol_references
-                .add_reference_to_class_member(
+                .add_reference_to_class_property(
                     &context.function_context,
-                    (fq_class_name, prop_name),
+                    (declaring_class, prop_name),
                     false,
                 );
+            if declaring_class != fq_class_name {
+                analysis_data
+                    .symbol_references
+                    .add_reference_to_class_property(
+                        &context.function_context,
+                        (fq_class_name, prop_name),
+                        false,
+                    );
+            }
 
             // Track member definition location for go-to-definition support
             if statements_analyzer
@@ -529,11 +550,25 @@ pub(crate) fn analyze_atomic_assignment(
     } else {
         analysis_data
             .symbol_references
-            .add_reference_to_class_member(
+            .add_reference_to_class_property(
                 &context.function_context,
                 (fq_class_name, prop_name),
                 false,
             );
+
+        // a write to an inherited property is a use of the declaring class's one
+        if let Some(declaring_class) =
+            codebase.get_declaring_class_for_property(&fq_class_name, &prop_name)
+            && declaring_class != fq_class_name
+        {
+            analysis_data
+                .symbol_references
+                .add_reference_to_class_property(
+                    &context.function_context,
+                    (declaring_class, prop_name),
+                    false,
+                );
+        }
 
         // Track member definition location for go-to-definition support
         if statements_analyzer

@@ -1,0 +1,45 @@
+abstract class Base {
+  public function __construct(
+    private string $name,
+    private bool $flag,
+  ) {}
+
+  public function describe(): string {
+    return $this->name.($this->flag ? '!' : '');
+  }
+}
+
+final class Inherits extends Base {
+  public static function make(): Inherits {
+    return new self('self', true);
+  }
+}
+
+final class Overrides extends Base {
+  public function __construct(string $name) {
+    parent::__construct(
+      $name,
+      false,
+    );
+  }
+
+  const int DEFAULT = 3;
+}
+
+final class Only {
+  public function __construct() {}
+}
+
+final class OnlyWithTrailingComma {
+  public function __construct() {}
+}
+
+<<__EntryPoint>>
+function main(): void {
+  $vals = vec[1, 2];
+  echo (new Inherits('a', true))->describe();
+  echo (new Overrides('b'))->describe();
+  echo Inherits::make()->describe();
+  $_ = new Only();
+  $_ = new OnlyWithTrailingComma();
+}

@@ -1,0 +1,16 @@
+final class Foo {
+    // A section comment that stays
+
+    private string $a = 'x;y';
+    private int $used = 1;
+
+    public function bar(): string {
+        return $this->a.$this->used;
+    }
+}
+
+<<__EntryPoint>>
+function main(): void {
+    $f = new Foo();
+    echo $f->bar();
+}

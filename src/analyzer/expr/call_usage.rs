@@ -1,6 +1,7 @@
 use hakana_code_info::functionlike_identifier::FunctionLikeIdentifier;
 use hakana_code_info::functionlike_info::FunctionLikeInfo;
-use hakana_code_info::symbol_references::CallUsage;
+use hakana_code_info::issue::IssueKind;
+use hakana_code_info::symbol_references::{CallUsage, ConstructorCallSite};
 use hakana_parser::aast;
 use hakana_parser::aast::Pos;
 use hakana_str::StrId;
@@ -157,4 +158,124 @@ pub(crate) fn record_call(
         }
     }
     record(sa, data, context, callee, usage);
+}
+
+/// Records a call that runs a constructor, for the unused promoted property fix
+/// (which has to drop the argument a removed parameter received at every call).
+pub(crate) fn record_constructor_call(
+    sa: &StatementsAnalyzer,
+    data: &mut FunctionAnalysisData,
+    context: &BlockContext,
+    class: StrId,
+    dynamic: bool,
+    args: &[aast::Argument],
+    unpacked_arg: &Option<aast::Expr>,
+) {
+    let config = sa.get_config();
+    if !config.find_unused_definitions
+        || config.add_fixmes
+        || !(config
+            .issues_to_fix
+            .contains(&IssueKind::UnusedPrivateProperty)
+            || config
+                .issues_to_fix
+                .contains(&IssueKind::UnusedPublicOrProtectedProperty))
+    {
+        return;
+    }
+    let caller = context
+        .function_context
+        .calling_functionlike_id
+        .map(|id| id.to_ref())
+        .unwrap_or((
+            context
+                .function_context
+                .calling_class
+                .unwrap_or(sa.get_file_path().0),
+            StrId::EMPTY,
+        ));
+    let mut site = ConstructorCallSite {
+        class,
+        dynamic,
+        file: *sa.get_file_path(),
+        args_offset: args
+            .first()
+            .map_or(0, |arg| arg.to_expr_ref().pos().start_offset() as u32),
+        args: vec![],
+        has_named_args: false,
+        has_unpacked_args: unpacked_arg.is_some(),
+    };
+    for arg in args {
+        match arg {
+            aast::Argument::Anamed(..) => site.has_named_args = true,
+            aast::Argument::Ainout(..) => site.args.push(false),
+            aast::Argument::Anormal(expr) => site.args.push(is_droppable(expr)),
+        }
+    }
+    data.symbol_references
+        .constructor_call_sites
+        .entry(caller)
+        .or_default()
+        .push(site);
+}
+
+/// Whether removing an argument expression cannot change what a program does:
+/// it calls nothing, creates no objects and assigns nothing.
+fn is_droppable(expr: &aast::Expr) -> bool {
+    use aast::Expr_;
+    match &expr.2 {
+        Expr_::Null
+        | Expr_::True
+        | Expr_::False
+        | Expr_::Int(_)
+        | Expr_::Float(_)
+        | Expr_::String(_)
+        | Expr_::This
+        | Expr_::Id(_)
+        | Expr_::Lvar(_)
+        | Expr_::Dollardollar(_)
+        | Expr_::ClassConst(_)
+        | Expr_::ClassGet(_)
+        | Expr_::Nameof(_)
+        | Expr_::EnumClassLabel(_)
+        | Expr_::FunctionPointer(_)
+        | Expr_::Efun(_)
+        | Expr_::Lfun(_) => true,
+        Expr_::String2(parts) | Expr_::Tuple(parts) => parts.iter().all(is_droppable),
+        Expr_::PrefixedString(inner) => is_droppable(&inner.1),
+        Expr_::ValCollection(inner) => inner.2.iter().all(is_droppable),
+        Expr_::KeyValCollection(inner) => inner
+            .2
+            .iter()
+            .all(|field| is_droppable(&field.0) && is_droppable(&field.1)),
+        Expr_::Shape(fields) => fields.iter().all(|field| match field {
+            aast::ShapeExprField::SFField(_, value) | aast::ShapeExprField::SFSplat(value) => {
+                is_droppable(value)
+            }
+        }),
+        Expr_::ArrayGet(inner) => {
+            is_droppable(&inner.0) && inner.1.as_ref().is_none_or(is_droppable)
+        }
+        Expr_::ObjGet(inner) => {
+            matches!(inner.3, aast::PropOrMethod::IsProp)
+                && is_droppable(&inner.0)
+                && matches!(inner.1.2, Expr_::Id(_))
+        }
+        Expr_::ReadonlyExpr(inner) => is_droppable(inner),
+        Expr_::Upcast(inner) | Expr_::Is(inner) => is_droppable(&inner.0),
+        Expr_::Cast(inner) => is_droppable(&inner.1),
+        Expr_::Unop(inner) => {
+            !matches!(
+                inner.0,
+                aast::Uop::Uincr | aast::Uop::Udecr | aast::Uop::Upincr | aast::Uop::Updecr
+            ) && is_droppable(&inner.1)
+        }
+        Expr_::Binop(binop) => is_droppable(&binop.lhs) && is_droppable(&binop.rhs),
+        Expr_::Eif(inner) => {
+            is_droppable(&inner.0)
+                && inner.1.as_ref().is_none_or(is_droppable)
+                && is_droppable(&inner.2)
+        }
+        _ => false,
+    }
 }

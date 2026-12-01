@@ -801,6 +801,16 @@ fn is_async_call_is_same_as_sync(
     true
 }
 
+/// Whether only whitespace separates the end of the comment from `offset` (the comment
+/// and the declaration are separated by an empty line, not by code).
+fn is_blank_line_between(file_source: &FileSource, comment_pos: &CommentPos, offset: u32) -> bool {
+    let comment_end = comment_pos.to_start_and_end_lnum_bol_offset().1.2;
+    file_source
+        .file_contents
+        .get(comment_end..offset as usize)
+        .is_some_and(|between| between.trim().is_empty())
+}
+
 #[allow(clippy::ptr_arg)]
 pub(crate) fn adjust_location_from_comments(
     comments: &Vec<(CommentPos, Comment)>,
@@ -815,7 +825,8 @@ pub(crate) fn adjust_location_from_comments(
         let (end_line, _, _) = end;
 
         if meta_start.start_line as usize == (end_line + 1)
-            || meta_start.start_line as usize == (end_line + 2)
+            || (meta_start.start_line as usize == (end_line + 2)
+                && is_blank_line_between(file_source, comment_pos, meta_start.start_offset))
         {
             match comment {
                 Comment::CmtLine(_) => {

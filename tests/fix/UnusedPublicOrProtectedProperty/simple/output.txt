@@ -1,5 +1,4 @@
 final class Foo {
-    public int ;
     public int $used = 1;
 }
 

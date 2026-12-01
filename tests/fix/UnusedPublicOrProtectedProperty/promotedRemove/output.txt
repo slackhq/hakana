@@ -1,0 +1,17 @@
+class Base {
+  public function __construct(
+    public string $name,
+  ) {}
+}
+
+final class Child extends Base {
+  public function __construct(string $name) {
+    parent::__construct($name);
+  }
+}
+
+<<__EntryPoint>>
+function main(): void {
+  echo (new Base('a'))->name;
+  echo (new Child('b'))->name;
+}

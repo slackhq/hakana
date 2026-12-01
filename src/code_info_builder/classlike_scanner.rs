@@ -675,6 +675,9 @@ pub(crate) fn scan(
             StrId::HAKANA_IMMUTABLE => {
                 storage.immutable = true;
             }
+            StrId::CONSISTENT_CONSTRUCT => {
+                storage.preserve_constructor_signature = true;
+            }
             StrId::HAKANA_TEST_ONLY => {
                 storage.is_production_code = false;
                 storage.is_test_only_code = true;
@@ -953,6 +956,18 @@ fn visit_xhp_attribute(
     if let Some(type_hint) = &xhp_attribute.0.1 {
         let (line, bol, offset) = type_hint
             .0
+            .to_start_and_end_lnum_bol_offset(file_source.line_index)
+            .0;
+        stmt_pos.start_offset = offset as u32;
+        stmt_pos.start_line = line as u32;
+        stmt_pos.start_column = (offset - bol) as u16;
+    }
+
+    // `enum {'a', 'b'} name` has no type hint: the declaration starts at `enum`
+    if let Some((enum_pos, _)) = &xhp_attribute.3
+        && (enum_pos.start_offset() as u32) < stmt_pos.start_offset
+    {
+        let (line, bol, offset) = enum_pos
             .to_start_and_end_lnum_bol_offset(file_source.line_index)
             .0;
         stmt_pos.start_offset = offset as u32;

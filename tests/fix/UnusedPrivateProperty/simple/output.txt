@@ -1,5 +1,4 @@
 final class Foo {
-    private int ;
     private int $used = 1;
 
     public function bar(): int {

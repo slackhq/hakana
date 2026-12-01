@@ -5,6 +5,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    code_location::FilePath,
     diff::CodebaseDiff,
     function_context::{FunctionContext, FunctionLikeIdentifier},
 };
@@ -58,9 +59,33 @@ impl CallUsage {
     }
 }
 
+/// A call that runs a constructor: `new C(...)`, `parent::__construct(...)`.
+/// Only recorded when an unused-property fix may have to drop the argument a
+/// promoted constructor parameter receives, so it costs nothing otherwise.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "memory-profile", derive(allocative::Allocative))]
+pub struct ConstructorCallSite {
+    /// The class named at the call (for `parent::__construct`, the parent).
+    pub class: StrId,
+    /// The call may run the constructor of a subclass of `class` instead
+    /// (`new static`, `new $classname`, a type parameter).
+    pub dynamic: bool,
+    pub file: FilePath,
+    /// Where the first argument starts (0 if there is none), which locates
+    /// the call in the file's syntax tree.
+    pub args_offset: u32,
+    /// Whether each positional argument can be dropped: evaluating it has no
+    /// effect and it is not `inout`.
+    pub args: Vec<bool>,
+    pub has_named_args: bool,
+    pub has_unpacked_args: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[cfg_attr(feature = "memory-profile", derive(allocative::Allocative))]
 pub struct SymbolReferences {
+    #[cfg_attr(feature = "memory-profile", allocative(visit = hakana_str::memory_profile::hash_map))]
+    pub constructor_call_sites: FxHashMap<(StrId, StrId), Vec<ConstructorCallSite>>,
     #[cfg_attr(feature = "memory-profile", allocative(visit = hakana_str::memory_profile::hash_map_of_maps))]
     pub production_call_usage: FxHashMap<(StrId, StrId), FxHashMap<(StrId, StrId), CallUsage>>,
     #[cfg_attr(feature = "memory-profile", allocative(visit = hakana_str::memory_profile::hash_map_of_maps))]
@@ -84,6 +109,7 @@ pub struct SymbolReferences {
 impl SymbolReferences {
     pub fn new() -> Self {
         Self {
+            constructor_call_sites: FxHashMap::default(),
             production_call_usage: FxHashMap::default(),
             non_production_call_usage: FxHashMap::default(),
             symbol_references_to_symbols: FxHashMap::default(),
@@ -264,6 +290,38 @@ impl SymbolReferences {
         }
     }
 
+    /// Like [`Self::add_reference_to_class_member`], for a property. Members are
+    /// keyed by name whatever their kind, so a property read in a method of the
+    /// same name (`function x() { return $this->x; }`) is not a recursive call
+    /// and must be recorded.
+    pub fn add_reference_to_class_property(
+        &mut self,
+        function_context: &FunctionContext,
+        class_member: (StrId, StrId),
+        in_signature: bool,
+    ) {
+        if let Some(FunctionLikeIdentifier::Method(class_name, function_name)) =
+            &function_context.calling_functionlike_id
+            && (*class_name, *function_name) == class_member
+        {
+            let referencing_class_member = (*class_name, *function_name);
+            if in_signature {
+                self.symbol_references_to_symbols_in_signature
+                    .entry(referencing_class_member)
+                    .or_default()
+                    .insert(class_member);
+            } else {
+                self.symbol_references_to_symbols
+                    .entry(referencing_class_member)
+                    .or_default()
+                    .insert(class_member);
+            }
+            return;
+        }
+
+        self.add_reference_to_class_member(function_context, class_member, in_signature);
+    }
+
     pub fn add_reference_to_overridden_class_member(
         &mut self,
         function_context: &FunctionContext,
@@ -329,6 +387,12 @@ impl SymbolReferences {
     }
 
     pub fn extend(&mut self, other: Self) {
+        for (caller, sites) in other.constructor_call_sites {
+            self.constructor_call_sites
+                .entry(caller)
+                .or_default()
+                .extend(sites);
+        }
         for (caller, calls) in other.non_production_call_usage {
             let existing = self.non_production_call_usage.entry(caller).or_default();
             for (callee, usage) in calls {
@@ -608,6 +672,8 @@ impl SymbolReferences {
         self.symbol_references_to_overridden_members
             .retain(|symbol, _| !is_invalid(symbol));
         self.production_call_usage
+            .retain(|symbol, _| !is_invalid(symbol));
+        self.constructor_call_sites
             .retain(|symbol, _| !is_invalid(symbol));
         self.non_production_call_usage
             .retain(|symbol, _| !is_invalid(symbol));

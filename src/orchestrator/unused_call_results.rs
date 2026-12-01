@@ -64,17 +64,32 @@ pub(crate) fn check(
         let mut pending = vec![*member];
         let mut members = vec![];
         let mut family_usage = CallUsage::default();
+        let mut family_test_usage = CallUsage::default();
         let mut called = false;
+        let mut called_by_tests = false;
         while let Some(member) = pending.pop() {
             if let Some(call) = usage.get(&member) {
                 called = true;
                 family_usage.extend(call);
             }
+            if let Some(call) = test_usage.get(&member) {
+                called_by_tests = true;
+                family_test_usage.extend(call);
+            }
             if codebase
                 .functionlike_infos
                 .get(&member)
                 .is_some_and(|info| {
-                    !info.user_defined || info.generated || info.dynamically_callable
+                    !info.user_defined
+                        || info.generated
+                        || info.dynamically_callable
+                        // a contract declared or implemented in vendor/generated code
+                        || info.name_location.is_some_and(|pos| {
+                            !config.allow_issue_kind_in_file(
+                                &IssueKind::UnusedOptionalParameter,
+                                interner.lookup(&pos.file_path.0),
+                            )
+                        })
                 })
             {
                 // External/generated contracts can have callers we cannot see.
@@ -88,6 +103,11 @@ pub(crate) fn check(
                         pending.push(*neighbor);
                     }
                 }
+            }
+        }
+        if called_by_tests {
+            for member in &members {
+                test_usage.insert(*member, family_test_usage.clone());
             }
         }
         if called {
@@ -175,9 +195,10 @@ pub(crate) fn check(
                 || param.is_inout
                 || call.supplies(offset)
                 || param.suppressed_issues.as_ref().is_some_and(|issues| {
-                    issues
-                        .iter()
-                        .any(|(kind, _)| *kind == IssueKind::UnusedOptionalParameter)
+                    issues.iter().any(|(kind, _)| {
+                        *kind == IssueKind::UnusedOptionalParameter
+                            || *kind == IssueKind::ParameterOnlyUsedInTests
+                    })
                 })
             {
                 continue;
@@ -228,21 +249,38 @@ pub(crate) fn check(
             {
                 parameters_to_fix.push(offset);
             }
+            let supplied_by_tests = test_usage
+                .get(symbol)
+                .is_some_and(|usage| usage.supplies(offset));
             emit(
                 result,
                 config,
                 info,
                 path,
-                Issue::new(
-                    IssueKind::UnusedOptionalParameter,
-                    format!(
-                        "Optional parameter {} of {} is never supplied by production callers; its default is always used",
-                        interner.lookup(&param.name.0),
-                        id.to_string(interner),
-                    ),
-                    param.name_location,
-                    &Some(id),
-                ),
+                if supplied_by_tests {
+                    // a test seam: production code always uses the default
+                    Issue::new(
+                        IssueKind::ParameterOnlyUsedInTests,
+                        format!(
+                            "Optional parameter {} of {} is only supplied by tests; production callers always use its default",
+                            interner.lookup(&param.name.0),
+                            id.to_string(interner),
+                        ),
+                        param.name_location,
+                        &Some(id),
+                    )
+                } else {
+                    Issue::new(
+                        IssueKind::UnusedOptionalParameter,
+                        format!(
+                            "Optional parameter {} of {} is never supplied by production callers; its default is always used",
+                            interner.lookup(&param.name.0),
+                            id.to_string(interner),
+                        ),
+                        param.name_location,
+                        &Some(id),
+                    )
+                },
             );
         }
         if !parameters_to_fix.is_empty() {

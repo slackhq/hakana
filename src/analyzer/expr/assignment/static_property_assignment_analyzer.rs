@@ -137,7 +137,21 @@ pub(crate) fn analyze(
 
         analysis_data
             .symbol_references
-            .add_reference_to_class_member(&context.function_context, property_id, false);
+            .add_reference_to_class_property(&context.function_context, property_id, false);
+
+        // a write to an inherited static property is a use of the declaring class's one
+        if let Some(declaring_class) =
+            codebase.get_declaring_class_for_property(&fq_class_name, &prop_name)
+            && declaring_class != fq_class_name
+        {
+            analysis_data
+                .symbol_references
+                .add_reference_to_class_property(
+                    &context.function_context,
+                    (declaring_class, prop_name),
+                    false,
+                );
+        }
 
         // Track member definition location for go-to-definition support
         if statements_analyzer

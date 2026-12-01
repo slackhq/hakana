@@ -1,4 +1,4 @@
 {
-    "allowed_issues": ["UnusedOptionalParameter"],
+    "allowed_issues": ["UnusedOptionalParameter", "ParameterOnlyUsedInTests"],
     "test_files": ["*.test.hack"]
 }

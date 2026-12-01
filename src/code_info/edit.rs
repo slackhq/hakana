@@ -24,12 +24,6 @@ pub enum EditKind {
         line_start: u32,
     },
 
-    /// Like TrimPrecedingWhitespace but also removes a trailing comma if present
-    TrimPrecedingWhitespaceAndTrailingComma {
-        /// The offset of the beginning of the line
-        line_start: u32,
-    },
-
     /// Remove the text but preserve non-whitespace content between end and line_end
     TrimTrailingWhitespace {
         /// The offset of the end of the line
@@ -81,19 +75,6 @@ impl Edit {
         }
     }
 
-    /// Create a removal that trims preceding whitespace and trailing comma
-    pub fn delete_with_preceding_whitespace_and_trailing_comma(
-        start: u32,
-        end: u32,
-        line_start: u32,
-    ) -> Self {
-        Self {
-            start,
-            end,
-            kind: EditKind::TrimPrecedingWhitespaceAndTrailingComma { line_start },
-        }
-    }
-
     /// Create a removal that trims trailing whitespace
     pub fn delete_with_trailing_whitespace(start: u32, end: u32, line_end: u32) -> Self {
         Self {
@@ -122,13 +103,6 @@ impl fmt::Display for Edit {
                 write!(
                     f,
                     "{}..{} -> (remove, trim preceding from {})",
-                    self.start, self.end, line_start
-                )
-            }
-            EditKind::TrimPrecedingWhitespaceAndTrailingComma { line_start } => {
-                write!(
-                    f,
-                    "{}..{} -> (remove, trim preceding from {}, trim trailing comma)",
                     self.start, self.end, line_start
                 )
             }
@@ -326,30 +300,6 @@ fn apply_single_edit(source: &str, edit: &Edit) -> Result<String, String> {
             }
 
             Ok(source[..actual_start].to_string() + &source[end..])
-        }
-
-        EditKind::TrimPrecedingWhitespaceAndTrailingComma { line_start } => {
-            let mut actual_start = start;
-            let mut actual_end = end;
-            let line_start_usize = *line_start as usize;
-
-            // Check if content between line_start and start is all whitespace
-            let potential_whitespace = &source[line_start_usize..start];
-            if potential_whitespace.chars().all(|c| c.is_whitespace()) {
-                actual_start = line_start_usize;
-
-                // Also remove preceding newline if present
-                if line_start_usize > 0 && &source[line_start_usize - 1..line_start_usize] == "\n" {
-                    actual_start = line_start_usize - 1;
-                }
-            }
-
-            // Remove trailing comma if present
-            if actual_end < source.len() && &source[actual_end..actual_end + 1] == "," {
-                actual_end += 1;
-            }
-
-            Ok(source[..actual_start].to_string() + &source[actual_end..])
         }
 
         EditKind::TrimTrailingWhitespace { line_end } => {

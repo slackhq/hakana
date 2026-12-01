@@ -1,0 +1,55 @@
+abstract class Entity {
+
+	/** Docs for render */
+	abstract public function render(): string;
+}
+
+final class Used extends Entity {
+	public static function getSchema(): string {
+		return 'u';
+	}
+
+	<<__Override>>
+	public function render(): string {
+		return 'u';
+	}
+}
+
+final class AlsoUsed extends Entity {
+	<<__Memoize>>
+	public static function getSchema(): string {
+		return 'a';
+	}
+
+	<<__Override>>
+	public function render(): string {
+		return 'a';
+	}
+}
+
+final class Unused extends Entity {
+
+	<<__Override>>
+	public function render(): string {
+		return 'x';
+	}
+}
+
+interface HasName {
+}
+
+final class Named implements HasName {
+}
+
+function render_any(Entity $e): string {
+	return $e->render();
+}
+
+<<__EntryPoint>>
+function main(): void {
+	echo Used::getSchema();
+	echo AlsoUsed::getSchema();
+	echo render_any(new Unused());
+	$n = new Named();
+	echo $n is HasName ? 'y' : 'n';
+}

@@ -1,0 +1,2 @@
+ERROR: ParameterOnlyUsedInTests - input.hack:2:38 - Optional parameter $exclude_deleted of Store::fetch is only supplied by tests; production callers always use its default
+ERROR: ParameterOnlyUsedInTests - input.hack:7:38 - Optional parameter $exclude_deleted of DbStore::fetch is only supplied by tests; production callers always use its default

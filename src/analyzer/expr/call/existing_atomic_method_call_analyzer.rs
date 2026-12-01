@@ -73,6 +73,29 @@ pub(crate) fn analyze(
         classlike_name = context.function_context.calling_class.unwrap();
     }
 
+    add_xhp_attribute_reference_for_accessor_call(
+        statements_analyzer,
+        classlike_name,
+        method_name,
+        call_expr.1,
+        analysis_data,
+        context,
+    );
+
+    if *method_name == StrId::CONSTRUCT {
+        // `parent::__construct(...)` runs exactly the parent's constructor; a
+        // virtual call or one on an object may run a subclass's.
+        crate::expr::call_usage::record_constructor_call(
+            statements_analyzer,
+            analysis_data,
+            context,
+            classlike_name,
+            is_virtual || lhs_expr.is_some(),
+            call_expr.1,
+            call_expr.2,
+        );
+    }
+
     let method_id = MethodIdentifier(classlike_name, *method_name);
 
     let declaring_method_id = codebase.get_declaring_method_id(&method_id);
@@ -851,5 +874,49 @@ fn handle_defined_shape_idx(
                 .file_source
                 .file_path_actual,
         );
+    }
+}
+
+/// `$xhp->getAttribute('name')`, `$xhp->setAttribute('name', ..)` and friends read or
+/// write the XHP attribute `name` just like `$xhp->:name` or `<elem name=..>` do.
+fn add_xhp_attribute_reference_for_accessor_call(
+    statements_analyzer: &StatementsAnalyzer,
+    classlike_name: StrId,
+    method_name: &StrId,
+    args: &[aast::Argument],
+    analysis_data: &mut FunctionAnalysisData,
+    context: &BlockContext,
+) {
+    let Some(aast::Argument::Anormal(aast::Expr(_, _, aast::Expr_::String(attribute_name)))) =
+        args.first()
+    else {
+        return;
+    };
+
+    if !matches!(
+        statements_analyzer.interner.lookup(method_name),
+        "getAttribute" | "setAttribute" | "isAttributeSet" | "removeAttribute"
+    ) {
+        return;
+    }
+
+    let codebase = statements_analyzer.codebase;
+    let Some(property_name) = statements_analyzer
+        .interner
+        .get(&format!(":{}", attribute_name))
+    else {
+        return;
+    };
+
+    if let Some(declaring_class) =
+        codebase.get_declaring_class_for_property(&classlike_name, &property_name)
+    {
+        analysis_data
+            .symbol_references
+            .add_reference_to_class_member(
+                &context.function_context,
+                (declaring_class, property_name),
+                false,
+            );
     }
 }

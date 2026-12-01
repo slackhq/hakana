@@ -159,7 +159,7 @@ pub(crate) fn analyze(
 
     analysis_data
         .symbol_references
-        .add_reference_to_class_member(
+        .add_reference_to_class_property(
             &context.function_context,
             (property_id.0, property_id.1),
             false,
@@ -172,7 +172,7 @@ pub(crate) fn analyze(
     {
         analysis_data
             .symbol_references
-            .add_reference_to_class_member(
+            .add_reference_to_class_property(
                 &context.function_context,
                 (declaring_property_class, property_id.1),
                 false,
@@ -401,7 +401,7 @@ fn analyze_variable_static_property_fetch(
 
     analysis_data
         .symbol_references
-        .add_reference_to_class_member(
+        .add_reference_to_class_property(
             &context.function_context,
             (property_id.0, property_id.1),
             false,

@@ -1,5 +1,5 @@
 {
-    "allowed_issues": ["UnusedReturnValue", "UnusedOptionalParameter", "UnusedFunctionCall"],
+    "allowed_issues": ["UnusedReturnValue", "UnusedOptionalParameter", "ParameterOnlyUsedInTests", "UnusedFunctionCall"],
     "find_unused_expressions": true,
     "test_files": ["*.test.hack"]
 }

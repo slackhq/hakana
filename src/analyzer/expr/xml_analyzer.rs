@@ -287,12 +287,33 @@ fn handle_attribute_spread(
             }) = expr_type_atomic
                 && let Some(spread_class_info) = codebase.classlike_infos.get(spread_xhp_class)
             {
+                // every attribute of the spread object, including inherited ones
                 let all_attributes = spread_class_info
-                    .properties
+                    .declaring_property_ids
                     .iter()
-                    .filter(|p| matches!(p.1.kind, PropertyKind::XhpAttribute { .. }));
+                    .filter(|(name, declaring_class)| {
+                        codebase
+                            .classlike_infos
+                            .get(*declaring_class)
+                            .and_then(|info| info.properties.get(*name))
+                            .is_some_and(|p| matches!(p.kind, PropertyKind::XhpAttribute { .. }))
+                    })
+                    .collect::<Vec<_>>();
 
                 for spread_attribute in all_attributes {
+                    // the element receives the attribute, as if it were written out
+                    if let Some(target_declaring_class) =
+                        codebase.get_declaring_class_for_property(element_name, spread_attribute.0)
+                    {
+                        analysis_data
+                            .symbol_references
+                            .add_reference_to_class_property(
+                                &context.function_context,
+                                (target_declaring_class, *spread_attribute.0),
+                                false,
+                            );
+                    }
+
                     // This position doubles as the receiver and fetched value.
                     // The receiver type is supplied explicitly below; do not
                     // union the receiver (or previous attribute) into the value.
@@ -520,13 +541,30 @@ fn get_attribute_name(
             ));
         };
 
+        // The attribute may be declared by a parent class, or imported with
+        // `attribute :other;`: the declaring class's attribute is the one used.
+        let declaring_class = statements_analyzer
+            .codebase
+            .get_declaring_class_for_property(element_name, &attribute_name)
+            .unwrap_or(*element_name);
+
         analysis_data
             .symbol_references
-            .add_reference_to_class_member(
+            .add_reference_to_class_property(
                 &context.function_context,
-                (*element_name, attribute_name),
+                (declaring_class, attribute_name),
                 false,
             );
+
+        if declaring_class != *element_name {
+            analysis_data
+                .symbol_references
+                .add_reference_to_class_property(
+                    &context.function_context,
+                    (*element_name, attribute_name),
+                    false,
+                );
+        }
 
         // Track member definition location for go-to-definition support
         if statements_analyzer

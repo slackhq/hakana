@@ -38,9 +38,11 @@ use unused_symbols::find_unused_definitions;
 mod analyzer;
 mod ast_differ;
 mod cache;
+mod cst_edits;
 mod diff;
 pub mod file;
 mod optional_parameter_fixer;
+mod promoted_property_fixer;
 mod read_ahead;
 pub mod scanner;
 mod unused_call_results;
@@ -330,6 +332,7 @@ pub fn scan_and_analyze_with_progress<F: FnOnce()>(
 
     chaos_monkey();
 
+    let analysis_filter = filter.clone();
     analyze_files(
         files_to_analyze,
         arc_scan_data.clone(),
@@ -376,6 +379,7 @@ pub fn scan_and_analyze_with_progress<F: FnOnce()>(
             &mut scan_data.codebase,
             &scan_data.interner,
             &ignored_paths,
+            analysis_filter.as_deref(),
             &mut scan_data.file_system,
         );
     }

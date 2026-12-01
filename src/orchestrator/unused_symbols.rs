@@ -2,7 +2,7 @@ use chrono::{Datelike, Utc};
 use hakana_analyzer::config::Config;
 use hakana_code_info::analysis_result::{AnalysisResult, Replacement};
 use hakana_code_info::classlike_info::ClassLikeInfo;
-use hakana_code_info::code_location::{HPos, StmtStart};
+use hakana_code_info::code_location::{FilePath, HPos, StmtStart};
 use hakana_code_info::codebase_info::symbols::SymbolKind;
 use hakana_code_info::codebase_info::{CodebaseInfo, Symbols};
 use hakana_code_info::functionlike_identifier::FunctionLikeIdentifier;
@@ -15,7 +15,9 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use std::sync::Arc;
 
+use crate::cst_edits::{CstFile, child, child_token, item_value, list_items};
 use crate::file::VirtualFileSystem;
+use hakana_parser::cst::{Node, SyntaxKind};
 
 pub(crate) fn find_unused_definitions(
     analysis_result: &mut AnalysisResult,
@@ -23,6 +25,7 @@ pub(crate) fn find_unused_definitions(
     codebase: &mut CodebaseInfo,
     interner: &Interner,
     ignored_paths: &Option<FxHashSet<String>>,
+    filter: Option<&str>,
     file_system: &mut VirtualFileSystem,
 ) {
     // don't show unused definitions if we have any invalid Hack files
@@ -123,6 +126,9 @@ pub(crate) fn find_unused_definitions(
         .into_keys()
         .collect::<FxHashSet<_>>();
 
+    // declarations to remove, planned on each file's lossless tree at the end
+    let mut member_removals: FxHashMap<FilePath, FxHashSet<MemberRemoval>> = FxHashMap::default();
+
     'outer1: for (functionlike_name, functionlike_info) in &codebase.functionlike_infos {
         if functionlike_name.1 == StrId::EMPTY
             && functionlike_info.user_defined
@@ -204,6 +210,8 @@ pub(crate) fn find_unused_definitions(
             }
         }
     }
+
+    let mut promoted_candidates = vec![];
 
     'outer2: for (classlike_name, classlike_info) in &codebase.classlike_infos {
         if classlike_info.user_defined && !classlike_info.generated {
@@ -444,20 +452,42 @@ pub(crate) fn find_unused_definitions(
                             continue;
                         }
 
-                        if config.issues_to_fix.contains(&issue.kind) && !config.add_fixmes {
-                            let meta_start = functionlike_storage.meta_start;
-                            let def_pos = functionlike_storage.def_location;
-                            analysis_result
-                                .replacements
+                        // Removing an implementation of an abstract (or interface) method
+                        // also requires removing that declaration, see below.
+                        let parent_declaration_fixes = if config.issues_to_fix.contains(&issue.kind)
+                            && !config.add_fixmes
+                            && issue.kind == IssueKind::UnusedInheritedMethod
+                        {
+                            plan_abstract_declaration_removal(
+                                classlike_name,
+                                method_name_ptr,
+                                classlike_info,
+                                codebase,
+                                interner,
+                                config,
+                                ignored_paths,
+                                &referenced_symbols_and_members,
+                                &referenced_overridden_class_members,
+                            )
+                        } else {
+                            Some(vec![])
+                        };
+
+                        if config.issues_to_fix.contains(&issue.kind)
+                            && !config.add_fixmes
+                            && let Some(parent_declaration_fixes) = parent_declaration_fixes
+                            && let Some(name_location) = functionlike_storage.name_location
+                        {
+                            member_removals
                                 .entry(pos.file_path)
                                 .or_default()
-                                .insert(
-                                    (meta_start.start_offset, def_pos.end_offset),
-                                    Replacement::TrimPrecedingWhitespace(
-                                        meta_start.start_offset + 1
-                                            - meta_start.start_column as u32,
-                                    ),
-                                );
+                                .insert(MemberRemoval::Declaration(name_location.start_offset));
+                            for (file_path, removal) in parent_declaration_fixes {
+                                member_removals
+                                    .entry(file_path)
+                                    .or_default()
+                                    .insert(removal);
+                            }
                         } else if config.can_add_issue(&issue) {
                             *analysis_result
                                 .issue_counts
@@ -518,7 +548,21 @@ pub(crate) fn find_unused_definitions(
                     }
                 }
 
+                // the properties of an attribute class are read through reflection
+                let is_attribute_class =
+                    classlike_info
+                        .all_parent_interfaces
+                        .iter()
+                        .any(|interface| {
+                            let name = interner.lookup(interface);
+                            name.starts_with("HH\\") && name.ends_with("Attribute")
+                        });
+
                 for (property_name_ptr, property_storage) in &classlike_info.properties {
+                    if is_attribute_class {
+                        continue;
+                    }
+
                     let pair = (*classlike_name, *property_name_ptr);
 
                     if !referenced_symbols_and_members.contains(&pair)
@@ -589,18 +633,21 @@ pub(crate) fn find_unused_definitions(
                             continue;
                         }
 
-                        if config.issues_to_fix.contains(&issue.kind) && !config.add_fixmes {
-                            if let Some(stmt_pos) = property_storage.stmt_pos {
-                                analysis_result
-                                    .replacements
-                                    .entry(pos.file_path)
+                        if config.issues_to_fix.contains(&issue.kind)
+                            && !config.add_fixmes
+                            && property_storage.is_promoted
+                        {
+                            promoted_candidates.push(crate::promoted_property_fixer::Candidate {
+                                class: *classlike_name,
+                                property: *property_name_ptr,
+                                issue,
+                            });
+                        } else if config.issues_to_fix.contains(&issue.kind) && !config.add_fixmes {
+                            if let Some(name_pos) = property_storage.pos {
+                                member_removals
+                                    .entry(name_pos.file_path)
                                     .or_default()
-                                    .insert(
-                                        (stmt_pos.start_offset, stmt_pos.end_offset),
-                                        Replacement::TrimPrecedingWhitespaceAndTrailingComma(
-                                            stmt_pos.start_offset - stmt_pos.start_column as u32,
-                                        ),
-                                    );
+                                    .insert(MemberRemoval::ListMember(name_pos.start_offset));
                             }
                         } else if config.can_add_issue(&issue) {
                             *analysis_result
@@ -615,6 +662,58 @@ pub(crate) fn find_unused_definitions(
                         }
                     }
                 }
+            }
+        }
+    }
+
+    apply_member_removals(analysis_result, member_removals, interner);
+
+    if !promoted_candidates.is_empty() {
+        let analyzed = |path: &str| {
+            filter.is_none_or(|filter| path.contains(filter))
+                && config.allow_issues_in_file(path)
+                && !ignored_paths
+                    .as_ref()
+                    .is_some_and(|paths| paths.iter().any(|ignored| path.contains(ignored)))
+        };
+        let unanalyzed_files = file_system
+            .file_hashes_and_times
+            .keys()
+            .filter(|file| {
+                let path = interner.lookup(&file.0);
+                !path.ends_with(".hhi") && !analyzed(path)
+            })
+            .copied()
+            .collect();
+        // Call sites in vendor or generated code (where these issues are ignored) must
+        // not be edited: the change would be lost, or would break the generator's output.
+        let is_editable = |file_path: FilePath| {
+            let path = interner.lookup(&file_path.0);
+            config.allow_issue_kind_in_file(&IssueKind::UnusedPrivateProperty, path)
+                && config
+                    .allow_issue_kind_in_file(&IssueKind::UnusedPublicOrProtectedProperty, path)
+                && !ignored_paths
+                    .as_ref()
+                    .is_some_and(|paths| paths.iter().any(|p| path.contains(p.as_str())))
+        };
+        for issue in crate::promoted_property_fixer::fix(
+            analysis_result,
+            codebase,
+            interner,
+            promoted_candidates,
+            unanalyzed_files,
+            &is_editable,
+        ) {
+            if config.can_add_issue(&issue) {
+                *analysis_result
+                    .issue_counts
+                    .entry(issue.kind.clone())
+                    .or_insert(0) += 1;
+                analysis_result
+                    .emitted_definition_issues
+                    .entry(issue.pos.file_path)
+                    .or_default()
+                    .push(issue);
             }
         }
     }
@@ -827,6 +926,14 @@ fn is_property_referenced_in_ancestor(
     codebase: &CodebaseInfo,
     referenced_symbols_and_members: &FxHashSet<(StrId, StrId)>,
 ) -> bool {
+    // A property of the class that redeclares one of a trait it uses (typically a
+    // promoted constructor parameter) is the one the trait's methods read.
+    if classlike_info.used_traits.iter().any(|used_trait| {
+        referenced_symbols_and_members.contains(&(*used_trait, *property_name_ptr))
+    }) {
+        return true;
+    }
+
     if matches!(property_storage.visibility, MemberVisibility::Private) {
         return false;
     }
@@ -1091,4 +1198,266 @@ fn check_enum_exclusivity(
             }
         }
     }
+}
+
+/// A declaration for a fix to remove, identified by the offset of its name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum MemberRemoval {
+    /// A method (or function) declaration.
+    Declaration(u32),
+    /// A property or XHP attribute: one item of a declaration that can declare
+    /// several (`private int $a, $b;`, `attribute string a, int b;`).
+    ListMember(u32),
+    /// The `__Override` attribute of the method.
+    OverrideAttribute(u32),
+}
+
+/// Plans the removals on each file's lossless tree.
+fn apply_member_removals(
+    analysis_result: &mut AnalysisResult,
+    member_removals: FxHashMap<FilePath, FxHashSet<MemberRemoval>>,
+    interner: &Interner,
+) {
+    for (file_path, removals) in member_removals {
+        let path = interner.lookup(&file_path.0);
+        let Some(file) = CstFile::read(path) else {
+            log::debug!("Not fixing {path}: it has no lossless tree");
+            continue;
+        };
+
+        let mut edits = vec![];
+        // items to remove from each list-like declaration, by the declaration's offset
+        let mut list_removals: FxHashMap<usize, (&Node, &Node, Vec<usize>)> = FxHashMap::default();
+
+        for removal in &removals {
+            match *removal {
+                MemberRemoval::Declaration(offset) => {
+                    if let Some((node, _)) = file
+                        .enclosing(offset, SyntaxKind::MethodishDeclaration)
+                        .or_else(|| file.enclosing(offset, SyntaxKind::FunctionDeclaration))
+                        && let Some(edit) = file.remove_declaration(node)
+                    {
+                        edits.push(edit);
+                    }
+                }
+                MemberRemoval::ListMember(offset) => {
+                    let found = [
+                        (SyntaxKind::PropertyDeclaration, "declarators"),
+                        (SyntaxKind::XHPClassAttributeDeclaration, "attributes"),
+                    ]
+                    .iter()
+                    .find_map(|(kind, field)| {
+                        let (declaration, _) = file.enclosing(offset, *kind)?;
+                        Some((declaration, child(declaration, field)?))
+                    });
+                    let Some((declaration, list)) = found else {
+                        continue;
+                    };
+                    let Some(index) = list_items(list).iter().position(|item| {
+                        item.first_token()
+                            .is_some_and(|first| first.start() <= offset as usize)
+                            && item
+                                .last_token()
+                                .is_some_and(|last| offset as usize <= last.end())
+                    }) else {
+                        continue;
+                    };
+                    let start = declaration.first_token().map(|t| t.start()).unwrap_or(0);
+                    list_removals
+                        .entry(start)
+                        .or_insert_with(|| (declaration, list, vec![]))
+                        .2
+                        .push(index);
+                }
+                MemberRemoval::OverrideAttribute(offset) => {
+                    let Some((method, _)) =
+                        file.enclosing(offset, SyntaxKind::MethodishDeclaration)
+                    else {
+                        continue;
+                    };
+                    let Some(specification) = child(method, "attribute") else {
+                        continue;
+                    };
+                    let Some(attributes) = child(specification, "attributes") else {
+                        continue;
+                    };
+                    let items = list_items(attributes);
+                    let Some(index) = items.iter().position(|item| {
+                        item_value(item)
+                            .and_then(|call| child_token(call, "type_"))
+                            .is_some_and(|name| file.text(name) == "__Override")
+                    }) else {
+                        continue;
+                    };
+                    if items.len() == 1 {
+                        edits.extend(file.remove_node_keeping_comments(specification));
+                    } else {
+                        edits.extend(
+                            file.remove_list_items_and_comments(attributes, &[index], false)
+                                .unwrap_or_default(),
+                        );
+                    }
+                }
+            }
+        }
+
+        for (declaration, list, mut indices) in list_removals.into_values() {
+            indices.sort_unstable();
+            indices.dedup();
+            if indices.len() == list_items(list).len() {
+                edits.extend(file.remove_declaration(declaration));
+            } else {
+                edits.extend(
+                    file.remove_list_items_and_comments(list, &indices, false)
+                        .unwrap_or_default(),
+                );
+            }
+        }
+
+        // neighbouring declarations can both claim the blank line between them
+        edits.sort_by_key(|((start, end), _)| (*start, *end));
+        let mut merged: Vec<((u32, u32), Replacement)> = vec![];
+        for ((start, end), replacement) in edits {
+            if let Some(((_, previous_end), Replacement::Remove)) = merged.last_mut()
+                && matches!(replacement, Replacement::Remove)
+                && start <= *previous_end
+            {
+                *previous_end = (*previous_end).max(end);
+                continue;
+            }
+            merged.push(((start, end), replacement));
+        }
+
+        let replacements = analysis_result.replacements.entry(file_path).or_default();
+        for (range, replacement) in merged {
+            replacements.insert(range, replacement);
+        }
+    }
+}
+
+/// An unused override of an abstract (or interface) method can only be removed
+/// together with that declaration, otherwise its class no longer implements it. The
+/// declaration is removable when nothing calls the method through it, which is the case
+/// here (the override would not be unused otherwise). The other implementations that
+/// are kept lose their `<<__Override>>`.
+///
+/// Returns the extra removals, or `None` if the override cannot be removed safely.
+fn plan_abstract_declaration_removal(
+    classlike_name: &StrId,
+    method_name: &StrId,
+    classlike_info: &ClassLikeInfo,
+    codebase: &CodebaseInfo,
+    interner: &Interner,
+    config: &Config,
+    ignored_paths: &Option<FxHashSet<String>>,
+    referenced_symbols_and_members: &FxHashSet<(StrId, StrId)>,
+    referenced_overridden_class_members: &FxHashSet<(StrId, StrId)>,
+) -> Option<Vec<(FilePath, MemberRemoval)>> {
+    let Some(parent_classes) = classlike_info.overridden_method_ids.get(method_name) else {
+        return Some(vec![]);
+    };
+
+    let is_fixable_file = |file_path: &FilePath| {
+        let path = interner.lookup(&file_path.0);
+        config.allow_issue_kind_in_file(&IssueKind::UnusedInheritedMethod, path)
+            && !ignored_paths
+                .as_ref()
+                .is_some_and(|paths| paths.iter().any(|p| path.contains(p.as_str())))
+    };
+
+    let mut removals = vec![];
+
+    for parent_class in parent_classes {
+        let parent_class_info = codebase.classlike_infos.get(parent_class)?;
+        let parent_method = codebase
+            .functionlike_infos
+            .get(&(*parent_class, *method_name))?;
+        let is_abstract = matches!(parent_class_info.kind, SymbolKind::Interface)
+            || parent_method
+                .method_info
+                .as_ref()
+                .is_some_and(|method_info| method_info.is_abstract);
+
+        if !is_abstract {
+            // the class keeps the inherited implementation
+            continue;
+        }
+
+        if !parent_class_info.user_defined
+            || parent_class_info.generated
+            || parent_method.overriding
+            || parent_class_info
+                .overridden_method_ids
+                .contains_key(method_name)
+            || referenced_symbols_and_members.contains(&(*parent_class, *method_name))
+            || !is_fixable_file(&parent_method.def_location.file_path)
+        {
+            return None;
+        }
+
+        // every other implementation of the declaration
+        for descendant in codebase.get_all_descendants(parent_class) {
+            if descendant == *classlike_name {
+                continue;
+            }
+
+            let Some(implementation) = codebase.functionlike_infos.get(&(descendant, *method_name))
+            else {
+                continue;
+            };
+
+            let descendant_info = codebase.classlike_infos.get(&descendant)?;
+
+            if implementation
+                .method_info
+                .as_ref()
+                .is_some_and(|method_info| method_info.is_abstract)
+                || descendant_info.generated
+                || !descendant_info.user_defined
+                || !is_fixable_file(&implementation.def_location.file_path)
+            {
+                return None;
+            }
+
+            let other_parents = descendant_info
+                .overridden_method_ids
+                .get(method_name)
+                .map(|parents| parents.iter().any(|parent| parent != parent_class))
+                .unwrap_or(false);
+
+            if other_parents || !implementation.overriding {
+                continue;
+            }
+
+            let implementation_is_kept = referenced_symbols_and_members
+                .contains(&(descendant, *method_name))
+                || referenced_overridden_class_members.contains(&(descendant, *method_name))
+                || is_method_referenced_somewhere_else(
+                    &descendant,
+                    method_name,
+                    codebase,
+                    descendant_info,
+                    referenced_symbols_and_members,
+                );
+
+            if !implementation_is_kept {
+                // removed as unused in its own right
+                continue;
+            }
+
+            let name_location = implementation.name_location?;
+            removals.push((
+                name_location.file_path,
+                MemberRemoval::OverrideAttribute(name_location.start_offset),
+            ));
+        }
+
+        let name_location = parent_method.name_location?;
+        removals.push((
+            name_location.file_path,
+            MemberRemoval::Declaration(name_location.start_offset),
+        ));
+    }
+
+    Some(removals)
 }

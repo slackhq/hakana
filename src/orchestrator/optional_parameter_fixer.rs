@@ -1,128 +1,197 @@
 use hakana_code_info::{analysis_result::Replacement, functionlike_info::FunctionLikeInfo};
+use hakana_parser::cst::{Node, SyntaxKind, Token, TokenKind};
 use hakana_str::Interner;
 
-/// Apply a signature edit as one replacement so adjacent removed parameters
-/// cannot leave overlapping edits or stray commas.
+use crate::cst_edits::{CstFile, Edit, child, child_token, item_value, list_items, tokens};
+
+/// A function or method declaration in a file's lossless tree.
+pub(crate) struct Function<'f> {
+    /// The `FunctionDeclaration` or `MethodishDeclaration`.
+    pub declaration: &'f Node,
+    pub header: &'f Node,
+    /// The `CompoundStatement` body, if there is one.
+    pub body: Option<&'f Node>,
+    /// The parameter list's `ListItem`s, one per parameter of `info`.
+    pub params: Vec<&'f Node>,
+}
+
+impl<'f> Function<'f> {
+    /// The declaration of `info`, found from where its name is.
+    pub fn find(file: &'f CstFile, info: &FunctionLikeInfo) -> Option<Self> {
+        let name = info.name_location?;
+        let (header, ancestors) =
+            file.enclosing(name.start_offset, SyntaxKind::FunctionDeclarationHeader)?;
+        if child_token(header, "name")?.start() != name.start_offset as usize {
+            return None;
+        }
+        let declaration = *ancestors.last()?;
+        let body = match declaration.kind() {
+            SyntaxKind::FunctionDeclaration => child(declaration, "body")?,
+            SyntaxKind::MethodishDeclaration => child(declaration, "function_body")?,
+            _ => return None,
+        };
+        let params = list_items(child(header, "parameter_list")?);
+        if params.len() != info.params.len() {
+            return None;
+        }
+        Some(Function {
+            declaration,
+            header,
+            body: (body.kind() == SyntaxKind::CompoundStatement).then_some(body),
+            params,
+        })
+    }
+
+    /// The `ParameterDeclaration` at `index`, if its name is `variable`.
+    pub fn param(&self, file: &CstFile, index: usize, variable: &str) -> Option<&'f Node> {
+        let param = item_value(self.params.get(index)?)?;
+        (param.kind() == SyntaxKind::ParameterDeclaration
+            && file.text(child_token(param, "name")?) == variable)
+            .then_some(param)
+    }
+
+    pub fn left_paren(&self) -> Option<&'f Token> {
+        child_token(self.header, "left_paren")
+    }
+
+    pub fn right_paren(&self) -> Option<&'f Token> {
+        child_token(self.header, "right_paren")
+    }
+
+    /// Whether what follows the parameters (contexts, return type, `where`
+    /// clause) uses `variable`, as in `[ctx $x]`.
+    pub fn header_mentions(&self, file: &CstFile, variable: &str) -> Option<bool> {
+        let right_paren = self.right_paren()?.start();
+        Some(
+            tokens(self.header)
+                .into_iter()
+                .filter(|token| token.start() > right_paren)
+                .any(|token| is_variable(file, token, variable)),
+        )
+    }
+
+    /// Whether the body uses `variable`. String interpolation counts.
+    pub fn body_mentions(&self, file: &CstFile, variable: &str) -> bool {
+        self.body.is_some_and(|body| {
+            tokens(body)
+                .into_iter()
+                .any(|token| is_variable(file, token, variable))
+        })
+    }
+
+    /// Edits that remove the parameters at `indices`, with the comments
+    /// before them.
+    pub fn remove_params(&self, file: &CstFile, indices: &[usize]) -> Option<Vec<Edit>> {
+        if indices.len() == self.params.len() {
+            // Every parameter goes: empty the parentheses, trailing comma and all.
+            return Some(vec![
+                file.remove_between(self.left_paren()?, self.right_paren()?),
+            ]);
+        }
+        file.remove_list_items_and_comments(child(self.header, "parameter_list")?, indices, true)
+    }
+
+    /// The indentation of the declaration's line.
+    pub fn indentation<'s>(&self, file: &'s CstFile) -> &'s str {
+        self.declaration
+            .first_token()
+            .and_then(|token| file.indentation(token))
+            .unwrap_or("")
+    }
+}
+
+fn is_variable(file: &CstFile, token: &Token, variable: &str) -> bool {
+    token.kind == TokenKind::Variable && file.text(token) == variable
+}
+
+/// Removes the selected optional parameters, which no call passes, and turns
+/// each into a local initialised with its default at the top of the body. A
+/// promoted one becomes a property assigned from that local.
 pub(crate) fn plan(
     info: &FunctionLikeInfo,
     interner: &Interner,
     source: &str,
     selected: &[usize],
-) -> Option<Vec<((u32, u32), Replacement)>> {
-    let name = info.name_location?;
-    let end = info.def_location.end_offset as usize;
-    let first_statement = info
-        .first_statement_offset
-        .map(|p| p as usize)
-        .unwrap_or(end - 1);
-    if end > source.len() || first_statement >= end {
-        return None;
-    }
-    let tokens = punctuation(source, name.end_offset as usize, first_statement + 1)?;
-    let mut generics = 0;
-    let open = tokens.iter().find_map(|&(offset, ch)| {
-        match ch {
-            b'<' => generics += 1,
-            b'>' => generics -= 1,
-            b'(' if generics == 0 => return Some(offset),
-            _ => {}
-        }
-        None
-    })?;
-    let mut depth = 0;
-    let close = tokens
-        .iter()
-        .filter(|(offset, _)| *offset >= open)
-        .find_map(|&(offset, ch)| {
-            match ch {
-                b'(' => depth += 1,
-                b')' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return Some(offset);
-                    }
-                }
-                _ => {}
-            }
-            None
-        })?;
-    let has_body = source.as_bytes().get(end - 1) == Some(&b'}');
-    let body_open = if has_body {
-        tokens
-            .iter()
-            .filter(|(offset, ch)| *offset > close && *offset <= first_statement && *ch == b'{')
-            .map(|(offset, _)| *offset)
-            .next_back()?
-    } else {
-        end - 1
-    };
-    let header = &source[close + 1..body_open];
+) -> Option<Vec<Edit>> {
+    let path = interner.lookup(&info.name_location?.file_path.0);
+    let file = CstFile::parse(source.to_string(), path)?;
+    let function = Function::find(&file, info)?;
     let mut properties = vec![];
     let mut locals = vec![];
     for &index in selected {
-        let param = info.params.get(index)?;
-        let default = param.default_value_location?;
-        let variable = interner.lookup(&param.name.0);
-        if header.contains(variable) {
+        let info_param = info.params.get(index)?;
+        let variable = interner.lookup(&info_param.name.0);
+        let param = function.param(&file, index, variable)?;
+        if function.header_mentions(&file, variable)? {
             // Removing a capability-dependent parameter also changes coeffects.
             return None;
         }
-        let value = source.get(default.start_offset as usize..default.end_offset as usize)?;
-        if value.contains("__LINE__") || value.contains("<<<") {
+        let default = child(param, "default_value")?;
+        if default.kind() != SyntaxKind::SimpleInitializer {
             return None;
         }
-        let start = if index == 0 {
-            open + 1
-        } else {
-            let previous = &info.params[index - 1];
-            let previous_end = previous
-                .default_value_location
-                .map(|p| p.end_offset)
-                .unwrap_or(previous.name_location.end_offset)
-                as usize;
-            tokens
-                .iter()
-                .find(|(offset, ch)| *offset >= previous_end && *offset < close && *ch == b',')?
-                .0
-                + 1
-        };
-        let type_start = param
-            .signature_type_location
-            .unwrap_or(param.name_location)
-            .start_offset as usize;
-        let comments = leading_comments(source.get(start..type_start)?);
+        let value_node = child(default, "value")?;
+        // `__LINE__` would change, and a heredoc or a string with line
+        // breaks can't be reindented.
+        if tokens(value_node).into_iter().any(|token| {
+            matches!(
+                token.kind,
+                TokenKind::HeredocStringLiteral
+                    | TokenKind::HeredocStringLiteralHead
+                    | TokenKind::HeredocStringLiteralTail
+                    | TokenKind::NowdocStringLiteral
+            ) || file.text(token) == "__LINE__"
+                || file.text(token).contains('\n')
+        }) {
+            return None;
+        }
+        let value = file.node_text(value_node)?;
+        let comments = function.params[index]
+            .first_token()
+            .map(|token| file.leading_comments(token))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|comment| {
+                // A suppression belonged to the removed parameter, not its local.
+                !comment.contains("HAKANA_FIXME[UnusedParameter]")
+                    && !comment.contains("HAKANA_IGNORE[UnusedParameter]")
+            })
+            .map(|comment| {
+                let mut comment = comment
+                    .lines()
+                    .map(str::trim)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                comment.push('\n');
+                comment
+            })
+            .collect::<String>();
         locals.push(format!("{comments}{variable} = {value};"));
-        if param.promoted_property {
-            if !has_body || !param.attributes.is_empty() {
-                return None;
-            }
-            let ty = param.signature_type_location?;
-            let mut prefix = source[start..ty.start_offset as usize].trim_start();
-            while prefix.starts_with("/*") || prefix.starts_with("//") {
-                let end = if prefix.starts_with("/*") {
-                    prefix.find("*/")? + 2
-                } else {
-                    prefix.find('\n')?
-                };
-                prefix = prefix[end..].trim_start();
-            }
-            if !prefix
-                .split_whitespace()
-                .all(|word| matches!(word, "public" | "protected" | "private" | "readonly"))
+        if info_param.promoted_property {
+            if function.body.is_none()
+                || !info_param.attributes.is_empty()
+                || !child(param, "attribute")?.is_missing()
             {
                 return None;
             }
-            if !prefix
-                .split_whitespace()
-                .any(|word| matches!(word, "public" | "protected" | "private"))
+            // Only visibility and `readonly` can move to the property.
+            if ["optional", "call_convention", "named", "pre_ellipsis"]
+                .iter()
+                .any(|field| child(param, field).is_none_or(|node| !node.is_missing()))
             {
                 return None;
             }
-            properties.push(format!(
-                "{} {} {variable};",
-                prefix.trim(),
-                &source[ty.start_offset as usize..ty.end_offset as usize]
-            ));
+            let visibility = child_token(param, "visibility")?;
+            let mut modifiers = file.text(visibility).to_string();
+            if let Some(readonly) = child_token(param, "readonly") {
+                modifiers.push(' ');
+                modifiers.push_str(file.text(readonly));
+            }
+            let ty = child(param, "type_")?;
+            if ty.is_missing() {
+                return None;
+            }
+            properties.push(format!("{modifiers} {} {variable};", file.node_text(ty)?));
             locals.push(format!(
                 "$this->{} = {variable};",
                 variable.trim_start_matches('$')
@@ -130,109 +199,15 @@ pub(crate) fn plan(
         }
     }
 
-    let mut segments = vec![];
-    let mut start = open + 1;
-    let mut trailing_comma = false;
-    for (index, param) in info.params.iter().enumerate() {
-        let param_end = param
-            .default_value_location
-            .map(|p| p.end_offset)
-            .unwrap_or(param.name_location.end_offset) as usize;
-        let separator = tokens
-            .iter()
-            .find(|(offset, ch)| *offset >= param_end && *offset < close && *ch == b',')
-            .map(|(offset, _)| *offset);
-        let segment_end = separator.unwrap_or(close);
-        if !selected.contains(&index) {
-            segments.push(&source[start..segment_end]);
-        }
-        start = separator.map(|offset| offset + 1).unwrap_or(close);
-        trailing_comma = separator.is_some();
-    }
-    let mut parameters = segments.join(",");
-    if !parameters.starts_with('\n') {
-        parameters = parameters.trim_start_matches([' ', '\t']).to_string();
-    }
-    if !segments.is_empty() && trailing_comma {
-        parameters.push(',');
-        parameters.push_str(&source[start..close]);
-    }
-    let mut replacements = vec![(
-        ((open + 1) as u32, close as u32),
-        Replacement::Substitute(parameters),
-    )];
-    if !has_body {
+    let mut replacements = function.remove_params(&file, selected)?;
+    let Some(body) = function.body else {
         return Some(replacements);
-    }
-    let declaration_indent = source[..info.def_location.start_offset as usize]
-        .rsplit('\n')
-        .next()
-        .unwrap_or("")
-        .chars()
-        .take_while(|c| c.is_whitespace())
-        .collect::<String>();
-    let body_indent = format!("{declaration_indent}\t");
-    let body_suffix = &source[body_open + 1..end];
-    let locals = locals
-        .iter()
-        .map(|local| local.replace('\n', &format!("\n{body_indent}")))
-        .collect::<Vec<_>>();
-    let empty_body = body_suffix.trim() == "}";
-    let insertion = if empty_body {
-        format!(
-            "\n{body_indent}{}\n{declaration_indent}",
-            locals.join(&format!("\n{body_indent}"))
-        )
-    } else if body_suffix.starts_with('\n') {
-        format!(
-            "\n{}{}",
-            body_indent,
-            locals.join(&format!("\n{body_indent}"))
-        )
-    } else if locals.iter().any(|local| local.contains('\n')) {
-        format!(
-            "\n{}{}\n{}",
-            body_indent,
-            locals.join(&format!("\n{body_indent}")),
-            body_indent
-        )
-    } else {
-        format!(
-            " {}{}",
-            locals.join(" "),
-            if body_suffix.starts_with(char::is_whitespace) {
-                ""
-            } else {
-                " "
-            }
-        )
     };
-    replacements.push((
-        (
-            (body_open + 1) as u32,
-            if empty_body {
-                (end - 1) as u32
-            } else {
-                (body_open + 1) as u32
-            },
-        ),
-        Replacement::Substitute(insertion),
-    ));
+    let declaration_indent = function.indentation(&file);
+    replacements.push(insert_locals(&file, body, declaration_indent, &locals)?);
     if !properties.is_empty() {
-        // A constructor's scanned comment prefix can include the class docblock.
-        // Never place its properties outside the enclosing class.
-        let offset = if punctuation(
-            source,
-            info.meta_start.start_offset as usize,
-            info.def_location.start_offset as usize,
-        )?
-        .iter()
-        .any(|(_, ch)| *ch == b'{')
-        {
-            info.def_location.start_offset
-        } else {
-            info.meta_start.start_offset
-        };
+        // Before the constructor and its doc comment.
+        let offset = file.start_with_comments(function.declaration.first_token()?) as u32;
         replacements.push((
             (offset, offset),
             Replacement::Substitute(format!(
@@ -244,80 +219,65 @@ pub(crate) fn plan(
     Some(replacements)
 }
 
-fn leading_comments(mut prefix: &str) -> String {
-    let mut comments = String::new();
-    loop {
-        prefix = prefix.trim_start();
-        let end = if prefix.starts_with("/*") {
-            prefix.find("*/").map(|end| end + 2)
-        } else if prefix.starts_with("//") {
-            Some(prefix.find('\n').unwrap_or(prefix.len()))
-        } else {
-            None
-        };
-        let Some(end) = end else {
-            break;
-        };
-        if prefix[..end].contains("HAKANA_FIXME[UnusedParameter]")
-            || prefix[..end].contains("HAKANA_IGNORE[UnusedParameter]")
-        {
-            // This suppression belonged to the removed parameter, not its local.
-            prefix = &prefix[end..];
-            continue;
-        }
-        comments.push_str(
-            &prefix[..end]
-                .lines()
-                .map(str::trim)
-                .collect::<Vec<_>>()
-                .join("\n"),
-        );
-        comments.push('\n');
-        prefix = &prefix[end..];
-    }
-    comments
-}
+/// The edit that puts `locals` at the top of a body.
+fn insert_locals(
+    file: &CstFile,
+    body: &Node,
+    declaration_indent: &str,
+    locals: &[String],
+) -> Option<Edit> {
+    let left_brace = child_token(body, "left_brace")?;
+    let right_brace = child_token(body, "right_brace")?;
+    let statements = child(body, "statements")?;
+    let default_indent = format!("{declaration_indent}\t");
+    let reindent = |indent: &str| {
+        locals
+            .iter()
+            .map(|local| local.replace('\n', &format!("\n{indent}")))
+            .collect::<Vec<_>>()
+    };
 
-/// Punctuation outside comments and quoted strings, retaining byte positions.
-/// Unsupported heredocs are left for manual review.
-fn punctuation(source: &str, start: usize, end: usize) -> Option<Vec<(usize, u8)>> {
-    let bytes = source.as_bytes();
-    let mut tokens = vec![];
-    let mut i = start;
-    while i < end {
-        match bytes[i] {
-            b'\'' | b'"' | b'`' => {
-                let quote = bytes[i];
-                i += 1;
-                while i < end && bytes[i] != quote {
-                    i += if bytes[i] == b'\\' { 2 } else { 1 };
-                }
-                i += 1;
-            }
-            b'/' if bytes.get(i + 1) == Some(&b'*') => {
-                i += 2;
-                while i + 1 < end && &bytes[i..i + 2] != b"*/" {
-                    i += 1;
-                }
-                i += 2;
-            }
-            b'/' if bytes.get(i + 1) == Some(&b'/') => {
-                while i < end && bytes[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            b'<' if bytes.get(i..i + 3) == Some(b"<<<")
-                && !source[i..].split('\n').next()?.contains(">>") =>
-            {
-                return None;
-            }
-            ch => {
-                if b"<>(){},;".contains(&ch) {
-                    tokens.push((i, ch));
-                }
-                i += 1;
-            }
-        }
+    if statements.is_missing() && file.leading_comments(right_brace).is_empty() {
+        // `{}`: put the locals on lines of their own.
+        let locals = reindent(&default_indent);
+        return Some((
+            (left_brace.end() as u32, right_brace.start() as u32),
+            Replacement::Substitute(format!(
+                "\n{default_indent}{}\n{declaration_indent}",
+                locals.join(&format!("\n{default_indent}"))
+            )),
+        ));
     }
-    Some(tokens)
+
+    let brace_trailing = &file.source[left_brace.end()..left_brace.full_end()];
+    if brace_trailing.contains('\n') {
+        // The body starts on the next line: the locals go before it, indented
+        // like its first statement.
+        let indent = statements
+            .first_token()
+            .and_then(|token| file.indentation(token))
+            .filter(|indent| !indent.is_empty())
+            .unwrap_or(&default_indent)
+            .to_string();
+        let locals = reindent(&indent);
+        let offset = left_brace.full_end() as u32;
+        return Some((
+            (offset, offset),
+            Replacement::Substitute(format!("{indent}{}\n", locals.join(&format!("\n{indent}")))),
+        ));
+    }
+
+    // `{ return $x; }`
+    let offset = left_brace.end() as u32;
+    let insertion = if locals.iter().any(|local| local.contains('\n')) {
+        let locals = reindent(&default_indent);
+        format!(
+            "\n{default_indent}{}\n{default_indent}",
+            locals.join(&format!("\n{default_indent}"))
+        )
+    } else {
+        let spaced = file.source[left_brace.end()..].starts_with(char::is_whitespace);
+        format!(" {}{}", locals.join(" "), if spaced { "" } else { " " })
+    };
+    Some(((offset, offset), Replacement::Substitute(insertion)))
 }
