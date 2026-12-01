@@ -785,13 +785,8 @@ fn add_dataflow<'a>(
 ) -> TUnion {
     // todo dispatch AddRemoveTaintsEvent
 
-    let exception_args = native_exception_args(
-        statements_analyzer,
-        functionlike_storage,
-        method_id,
-        args,
-        analysis_data,
-    );
+    let exception_args =
+        native_exception_args(functionlike_storage, method_id, args, analysis_data);
     let data_flow_graph = &mut analysis_data.data_flow_graph;
 
     if let GraphKind::WholeProgram(_) = &data_flow_graph.kind {
@@ -873,7 +868,6 @@ fn add_dataflow<'a>(
 }
 
 pub(super) fn native_exception_args(
-    statements_analyzer: &StatementsAnalyzer,
     functionlike_storage: Option<&FunctionLikeInfo>,
     method_id: &MethodIdentifier,
     args: &[aast::Argument],
@@ -881,8 +875,8 @@ pub(super) fn native_exception_args(
 ) -> Vec<(&'static str, Vec<DataFlowNode>)> {
     let native_exception = functionlike_storage.is_some_and(|storage| !storage.user_defined)
         && matches!(
-            statements_analyzer.interner.lookup(&method_id.0),
-            "Exception" | "Error" | "ErrorException"
+            method_id.0,
+            StrId::EXCEPTION | StrId::ERROR | StrId::ERROR_EXCEPTION
         );
     if native_exception {
         args.iter()
@@ -891,12 +885,8 @@ pub(super) fn native_exception_args(
                 let field = match offset {
                     0 => "message",
                     1 => "code",
-                    2 if statements_analyzer.interner.lookup(&method_id.0) != "ErrorException" => {
-                        "previous"
-                    }
-                    5 if statements_analyzer.interner.lookup(&method_id.0) == "ErrorException" => {
-                        "previous"
-                    }
+                    2 if method_id.0 != StrId::ERROR_EXCEPTION => "previous",
+                    5 if method_id.0 == StrId::ERROR_EXCEPTION => "previous",
                     _ => return None,
                 };
                 analysis_data

@@ -42,6 +42,23 @@ fn main() -> Result<()> {
         "HH\\Awaitable",
         "HH\\BuiltinEnum",
         "HH\\BuiltinEnumClass",
+        "HH\\ClassAttribute",
+        "HH\\ClassConstantAttribute",
+        "HH\\ClassLikeAttribute",
+        "HH\\EnumAttribute",
+        "HH\\EnumClassAttribute",
+        "HH\\FileAttribute",
+        "HH\\FunctionAttribute",
+        "HH\\InstancePropertyAttribute",
+        "HH\\LambdaAttribute",
+        "HH\\MethodAttribute",
+        "HH\\ModuleAttribute",
+        "HH\\ParameterAttribute",
+        "HH\\PropertyAttribute",
+        "HH\\StaticPropertyAttribute",
+        "HH\\TypeAliasAttribute",
+        "HH\\TypeConstantAttribute",
+        "HH\\TypeParameterAttribute",
         "HH\\Container",
         "HH\\EnumClass\\Label",
         "HH\\Facts\\enabled",
@@ -596,6 +613,26 @@ fn main() -> Result<()> {
         "version_compare",
         "vsprintf",
         "wordwrap",
+        "ErrorException",
+        "IExceptionWithPureGetMessage",
+        "ExceptionWithPureGetMessageTrait",
+        "getMessage",
+        "getCode",
+        "getPrevious",
+        "__toString",
+        "toString",
+        "exit",
+        "DOMElement",
+        "localName",
+        "JSON_HEX_TAG",
+        "ENT_QUOTES",
+        "createFromFormat",
+        "createElement",
+        "children",
+        "attributes",
+        "addChild",
+        "item",
+        "getNamedItem",
     ];
 
     writeln!(f, "impl StrId {{")?;
@@ -647,6 +684,10 @@ fn format_identifier(input: &str) -> String {
 
     if input == "HH\\type_structure" {
         return "TYPE_STRUCTURE_FN".to_string();
+    }
+
+    if input == "toString" {
+        return "TO_STRING_METHOD".to_string();
     }
 
     if input == "HH\\idx" {

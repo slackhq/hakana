@@ -549,14 +549,10 @@ pub(crate) fn find_unused_definitions(
                 }
 
                 // the properties of an attribute class are read through reflection
-                let is_attribute_class =
-                    classlike_info
-                        .all_parent_interfaces
-                        .iter()
-                        .any(|interface| {
-                            let name = interner.lookup(interface);
-                            name.starts_with("HH\\") && name.ends_with("Attribute")
-                        });
+                let is_attribute_class = classlike_info
+                    .all_parent_interfaces
+                    .iter()
+                    .any(StrId::is_hh_attribute_interface);
 
                 for (property_name_ptr, property_storage) in &classlike_info.properties {
                     if is_attribute_class {

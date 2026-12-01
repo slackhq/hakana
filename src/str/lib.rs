@@ -28,6 +28,31 @@ impl StrId {
     pub fn is_empty(&self) -> bool {
         self.0 == 0
     }
+
+    /// Whether this is one of the `HH\\*Attribute` interfaces that make a
+    /// class usable as an attribute.
+    pub fn is_hh_attribute_interface(&self) -> bool {
+        matches!(
+            *self,
+            StrId::CLASS_ATTRIBUTE
+                | StrId::CLASS_CONSTANT_ATTRIBUTE
+                | StrId::CLASS_LIKE_ATTRIBUTE
+                | StrId::ENUM_ATTRIBUTE
+                | StrId::ENUM_CLASS_ATTRIBUTE
+                | StrId::FILE_ATTRIBUTE
+                | StrId::FUNCTION_ATTRIBUTE
+                | StrId::INSTANCE_PROPERTY_ATTRIBUTE
+                | StrId::LAMBDA_ATTRIBUTE
+                | StrId::METHOD_ATTRIBUTE
+                | StrId::MODULE_ATTRIBUTE
+                | StrId::PARAMETER_ATTRIBUTE
+                | StrId::PROPERTY_ATTRIBUTE
+                | StrId::STATIC_PROPERTY_ATTRIBUTE
+                | StrId::TYPE_ALIAS_ATTRIBUTE
+                | StrId::TYPE_CONSTANT_ATTRIBUTE
+                | StrId::TYPE_PARAMETER_ATTRIBUTE
+        )
+    }
 }
 
 impl Interner {

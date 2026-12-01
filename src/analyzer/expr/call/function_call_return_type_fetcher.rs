@@ -959,15 +959,16 @@ fn add_dataflow(
         context,
         pos,
     );
-    let raw_request_body = matches!(functionlike_id, FunctionLikeIdentifier::Function(name)
-        if statements_analyzer.interner.lookup(name) == "file_get_contents")
-        && expr
-            .2
-            .first()
-            .and_then(|arg| analysis_data.get_expr_type(arg.to_expr_ref().pos()))
-            .and_then(|ty| ty.get_single_literal_string_value())
-            .as_deref()
-            == Some("php://input");
+    let raw_request_body = matches!(
+        functionlike_id,
+        FunctionLikeIdentifier::Function(StrId::FILE_GET_CONTENTS)
+    ) && expr
+        .2
+        .first()
+        .and_then(|arg| analysis_data.get_expr_type(arg.to_expr_ref().pos()))
+        .and_then(|ty| ty.get_single_literal_string_value())
+        .as_deref()
+        == Some("php://input");
 
     let json_encode = matches!(
         functionlike_id,
@@ -1985,7 +1986,7 @@ pub(crate) fn has_json_hex_tag(
             .file_analyzer
             .resolved_names
             .get(&(id.0.start_offset() as u32))
-            .is_some_and(|name| analyzer.interner.lookup(name) == "JSON_HEX_TAG"),
+            .is_some_and(|name| *name == StrId::JSON_HEX_TAG),
         aast::Expr_::Binop(binop) if binop.bop == hakana_parser::aast::Bop::Bar => {
             has_json_hex_tag(&binop.lhs, analyzer, data)
                 || has_json_hex_tag(&binop.rhs, analyzer, data)
@@ -2010,7 +2011,7 @@ fn has_ent_quotes(
             .file_analyzer
             .resolved_names
             .get(&(id.0.start_offset() as u32))
-            .is_some_and(|id| analyzer.interner.lookup(id) == "ENT_QUOTES"),
+            .is_some_and(|id| *id == StrId::ENT_QUOTES),
         aast::Expr_::Binop(binop) if binop.bop == hakana_parser::aast::Bop::Bar => {
             has_ent_quotes(&binop.lhs, analyzer, data) || has_ent_quotes(&binop.rhs, analyzer, data)
         }

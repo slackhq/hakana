@@ -664,7 +664,7 @@ fn add_dataflow(
         if let FunctionLikeIdentifier::Method(_, method_name) = functionlike_id
             && let Some(method_call_info) = method_call_info
             && let Some(dispatch_class) = method_call_info.dispatch_class
-            && method_name != &statements_analyzer.interner.get("__construct").unwrap()
+            && *method_name != StrId::CONSTRUCT
         {
             let mut targets = rustc_hash::FxHashSet::default();
             for dependent_classlike in codebase.get_all_descendants(&dispatch_class) {

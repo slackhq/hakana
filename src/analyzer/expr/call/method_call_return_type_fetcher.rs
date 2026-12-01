@@ -7,7 +7,7 @@ use hakana_code_info::ttype::get_mixed;
 use hakana_code_info::var_name::VarName;
 use hakana_code_info::{ExprId, GenericParent, VarId};
 use hakana_parser::aast;
-use hakana_str::{Interner, StrId};
+use hakana_str::StrId;
 use rustc_hash::FxHashMap;
 
 use hakana_code_info::classlike_info::ClassLikeInfo;
@@ -57,21 +57,19 @@ pub(crate) fn fetch(
         .map(|info| &info.where_constraints)
         .filter(|c| !c.is_empty());
 
-    let mut return_type_candidate = if let Some(return_type) = get_special_method_return(
-        method_id,
-        functionlike_storage,
-        statements_analyzer.interner,
-    ) {
-        return_type
-    } else {
-        functionlike_storage.return_type.clone().unwrap_or(
-            if method_id.1 == statements_analyzer.interner.get("__toString").unwrap() {
-                get_string()
-            } else {
-                get_mixed_any()
-            },
-        )
-    };
+    let mut return_type_candidate =
+        if let Some(return_type) = get_special_method_return(method_id, functionlike_storage) {
+            return_type
+        } else {
+            functionlike_storage
+                .return_type
+                .clone()
+                .unwrap_or(if method_id.1 == StrId::TO_STRING {
+                    get_string()
+                } else {
+                    get_mixed_any()
+                })
+        };
 
     let method_storage = &functionlike_storage.method_info.as_ref().unwrap();
 
@@ -169,11 +167,10 @@ pub(crate) fn fetch(
 fn get_special_method_return(
     method_id: &MethodIdentifier,
     functionlike_storage: &FunctionLikeInfo,
-    interner: &Interner,
 ) -> Option<TUnion> {
     match method_id.0 {
         StrId::DATE_TIME | StrId::DATE_TIME_IMMUTABLE => {
-            if interner.lookup(&method_id.1) == "createFromFormat" {
+            if method_id.1 == StrId::CREATE_FROM_FORMAT {
                 let mut false_or_datetime = TUnion::new(vec![
                     TAtomic::TNamedObject(TNamedObject {
                         name: method_id.0,
@@ -188,10 +185,10 @@ fn get_special_method_return(
             }
         }
         StrId::DOMDOCUMENT => {
-            if interner.lookup(&method_id.1) == "createElement" {
+            if method_id.1 == StrId::CREATE_ELEMENT {
                 let mut false_or_domelement = TUnion::new(vec![
                     TAtomic::TNamedObject(TNamedObject {
-                        name: interner.get("DOMElement").unwrap(),
+                        name: StrId::DOMELEMENT,
                         type_params: None,
                         is_this: false,
                         remapped_params: false,
@@ -203,8 +200,7 @@ fn get_special_method_return(
             }
         }
         StrId::DOMNAMED_NODE_MAP => {
-            let method_name = interner.lookup(&method_id.1);
-            if matches!(method_name, "item" | "getNamedItem") {
+            if matches!(method_id.1, StrId::ITEM | StrId::GET_NAMED_ITEM) {
                 // The hhi declares these as returning `Tnode`, but at runtime they
                 // return null when there is no such item (and false if the DOM
                 // object cannot be created). Keep the declared `Tnode` so that it
@@ -225,11 +221,11 @@ fn get_special_method_return(
                 return Some(return_type);
             }
         }
-        StrId::SIMPLE_XML_ELEMENT => match interner.lookup(&method_id.1) {
-            "children" | "attributes" | "addChild" => {
+        StrId::SIMPLE_XML_ELEMENT => match method_id.1 {
+            StrId::CHILDREN | StrId::ATTRIBUTES | StrId::ADD_CHILD => {
                 let null_or_simplexmlelement = TUnion::new(vec![
                     TAtomic::TNamedObject(TNamedObject {
-                        name: interner.get("SimpleXMLElement").unwrap(),
+                        name: StrId::SIMPLE_XML_ELEMENT,
                         type_params: None,
                         is_this: false,
                         remapped_params: false,
@@ -391,7 +387,6 @@ fn add_dataflow(
     ) && method_id.1 == StrId::CONSTRUCT
     {
         let exception_args = super::new_analyzer::native_exception_args(
-            statements_analyzer,
             Some(functionlike_storage),
             declaring_method_id,
             call_expr.1,
@@ -426,34 +421,26 @@ fn add_dataflow(
         GraphKind::WholeProgram(_)
     ) && !functionlike_storage.user_defined
         && matches!(
-            statements_analyzer.interner.lookup(&declaring_method_id.0),
-            "Exception"
-                | "Error"
-                | "Throwable"
-                | "IExceptionWithPureGetMessage"
-                | "ExceptionWithPureGetMessageTrait"
+            declaring_method_id.0,
+            StrId::EXCEPTION
+                | StrId::ERROR
+                | StrId::THROWABLE
+                | StrId::IEXCEPTION_WITH_PURE_GET_MESSAGE
+                | StrId::EXCEPTION_WITH_PURE_GET_MESSAGE_TRAIT
         )
         && let Some(lhs) = lhs_expr
     {
-        let field = match statements_analyzer.interner.lookup(&method_id.1) {
-            "getMessage" => Some("message"),
-            "getCode" => Some("code"),
-            "getPrevious" => Some("previous"),
+        let field = match method_id.1 {
+            StrId::GET_MESSAGE => Some(StrId::MESSAGE),
+            StrId::GET_CODE => Some(StrId::CODE),
+            StrId::GET_PREVIOUS => Some(StrId::PREVIOUS),
             _ => None,
         };
         let path = field
-            .map(|field| {
-                PathKind::PropertyFetch(
-                    declaring_method_id.0,
-                    statements_analyzer.interner.get(field).unwrap(),
-                )
-            })
+            .map(|field| PathKind::PropertyFetch(declaring_method_id.0, field))
             .or_else(|| {
-                matches!(
-                    statements_analyzer.interner.lookup(&method_id.1),
-                    "__toString" | "toString"
-                )
-                .then_some(PathKind::Serialize)
+                matches!(method_id.1, StrId::TO_STRING | StrId::TO_STRING_METHOD)
+                    .then_some(PathKind::Serialize)
             });
         if let Some(path) = path {
             let parents = analysis_data

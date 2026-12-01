@@ -45,7 +45,7 @@ pub(crate) fn analyze(
             statements_analyzer,
             &arg_type.unwrap_or(Rc::new(get_mixed_any())),
             &get_arraykey(false),
-            &FunctionLikeIdentifier::Function(statements_analyzer.interner.get("exit").unwrap()),
+            &FunctionLikeIdentifier::Function(StrId::EXIT),
             i,
             arg_expr,
             context,

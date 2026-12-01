@@ -332,10 +332,11 @@ fn plan_callers(
         let info = codebase.classlike_infos.get(member)?;
         // Attributes are instantiated by reflection, with the arguments their
         // uses give; nothing records those.
-        if info.all_parent_interfaces.iter().any(|interface| {
-            let name = interner.lookup(interface);
-            name.starts_with("HH\\") && name.ends_with("Attribute")
-        }) {
+        if info
+            .all_parent_interfaces
+            .iter()
+            .any(StrId::is_hh_attribute_interface)
+        {
             return None;
         }
     }
