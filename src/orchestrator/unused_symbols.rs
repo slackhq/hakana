@@ -375,6 +375,19 @@ pub(crate) fn find_unused_definitions(
 
                         let method_storage = functionlike_storage.method_info.as_ref().unwrap();
 
+                        if functionlike_storage.overriding
+                            && implements_required_protected_declaration(
+                                classlike_name,
+                                method_name_ptr,
+                                classlike_info,
+                                codebase,
+                                &referenced_symbols_and_members,
+                                &referenced_overridden_class_members,
+                            )
+                        {
+                            continue;
+                        }
+
                         // allow one-liner private construct statements that prevent instantiation
                         if *method_name_ptr == StrId::CONSTRUCT
                             && matches!(method_storage.visibility, MemberVisibility::Private)
@@ -1340,6 +1353,71 @@ fn apply_member_removals(
 /// are kept lose their `<<__Override>>`.
 ///
 /// Returns the extra removals, or `None` if the override cannot be removed safely.
+/// Hack lets a class call a protected method on any object when the class
+/// descends from the class that first declared the method. So when an abstract
+/// class declares a protected method, its subclasses can call that method on
+/// their sibling subclasses (`CryptoProvider` declares `getValue`, and `Crypto`
+/// calls it on a `CryptoValue`). Those calls reference only the sibling's
+/// implementation, but they still need the abstract declaration. And while the
+/// declaration stays, every concrete subclass has to keep implementing it.
+fn implements_required_protected_declaration(
+    classlike_name: &StrId,
+    method_name: &StrId,
+    classlike_info: &ClassLikeInfo,
+    codebase: &CodebaseInfo,
+    referenced_symbols_and_members: &FxHashSet<(StrId, StrId)>,
+    referenced_overridden_class_members: &FxHashSet<(StrId, StrId)>,
+) -> bool {
+    let Some(parent_classes) = classlike_info.overridden_method_ids.get(method_name) else {
+        return false;
+    };
+
+    parent_classes.iter().any(|parent_class| {
+        let Some(parent_method) = codebase
+            .functionlike_infos
+            .get(&(*parent_class, *method_name))
+            .and_then(|f| f.method_info.as_ref())
+        else {
+            return false;
+        };
+
+        if !parent_method.is_abstract
+            || !matches!(parent_method.visibility, MemberVisibility::Protected)
+        {
+            return false;
+        }
+
+        codebase
+            .get_all_descendants(parent_class)
+            .into_iter()
+            .any(|descendant| {
+                if descendant == *classlike_name {
+                    return false;
+                }
+
+                let Some(descendant_info) = codebase.classlike_infos.get(&descendant) else {
+                    return false;
+                };
+
+                codebase
+                    .functionlike_infos
+                    .get(&(descendant, *method_name))
+                    .and_then(|f| f.method_info.as_ref())
+                    .is_some_and(|m| !m.is_abstract)
+                    && (referenced_symbols_and_members.contains(&(descendant, *method_name))
+                        || referenced_overridden_class_members
+                            .contains(&(descendant, *method_name))
+                        || is_method_referenced_somewhere_else(
+                            &descendant,
+                            method_name,
+                            codebase,
+                            descendant_info,
+                            referenced_symbols_and_members,
+                        ))
+            })
+    })
+}
+
 fn plan_abstract_declaration_removal(
     classlike_name: &StrId,
     method_name: &StrId,
