@@ -571,12 +571,6 @@ pub(crate) fn find_unused_definitions(
                             &referenced_symbols_and_members,
                         )
                     {
-                        if let Some(suppressed_issues) = &property_storage.suppressed_issues
-                            && suppressed_issues.contains_key(&IssueKind::UnusedPrivateProperty)
-                        {
-                            continue;
-                        }
-
                         let issue =
                             if matches!(property_storage.visibility, MemberVisibility::Private) {
                                 Issue::new(
@@ -622,6 +616,14 @@ pub(crate) fn find_unused_definitions(
                                     )),
                                 )
                             };
+
+                        if property_storage
+                            .suppressed_issues
+                            .as_ref()
+                            .is_some_and(|suppressed| suppressed.contains_key(&issue.kind))
+                        {
+                            continue;
+                        }
 
                         let file_path = interner.lookup(&pos.file_path.0);
 

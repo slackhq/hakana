@@ -725,6 +725,7 @@ pub(crate) fn scan(
             file_source,
             &mut def_signature_nodes,
             all_uses,
+            all_custom_issues,
         );
 
         signature_hash =
@@ -1288,6 +1289,7 @@ fn visit_property_declaration(
     file_source: &FileSource,
     def_child_signature_nodes: &mut Vec<DefSignatureNode>,
     all_uses: &Uses,
+    all_custom_issues: &FxHashSet<String>,
 ) {
     let mut property_type = None;
 
@@ -1319,6 +1321,27 @@ fn visit_property_declaration(
         file_source.line_index,
     );
 
+    // `HAKANA_FIXME` comments on the lines before the declaration (or before the
+    // constructor parameter that promotes it)
+    // The span starts at the name, which may be on a later line than the type
+    let first_pos = match &property_type_location {
+        Some(type_pos) if type_pos.start_offset < def_pos.start_offset => type_pos,
+        _ => &def_pos,
+    };
+    let mut meta_start = MetaStart {
+        start_offset: first_pos.start_offset,
+        start_line: first_pos.start_line,
+        start_column: first_pos.start_column,
+    };
+    let mut suppressed_issues = vec![];
+    adjust_location_from_comments(
+        file_source.comments,
+        &mut meta_start,
+        file_source,
+        &mut suppressed_issues,
+        all_custom_issues,
+    );
+
     let uses_hash = get_uses_hash(
         all_uses
             .symbol_member_uses
@@ -1336,7 +1359,7 @@ fn visit_property_declaration(
         end_column: def_pos.end_column,
         signature_hash: xxhash_rust::xxh3::xxh3_64(
             &file_source.file_contents.as_bytes()
-                [def_pos.start_offset as usize..def_pos.end_offset as usize],
+                [meta_start.start_offset as usize..def_pos.end_offset as usize],
         )
         .wrapping_add(uses_hash),
         body_hash: None,
@@ -1379,7 +1402,11 @@ fn visit_property_declaration(
         soft_readonly: false,
         is_promoted: false,
         is_internal: matches!(property_node.visibility, aast::Visibility::Internal),
-        suppressed_issues: None,
+        suppressed_issues: if suppressed_issues.is_empty() {
+            None
+        } else {
+            Some(suppressed_issues.into_iter().collect())
+        },
     };
 
     if !matches!(property_node.visibility, aast::Visibility::Private) {

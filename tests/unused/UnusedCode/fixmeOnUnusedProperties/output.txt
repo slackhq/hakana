@@ -1,0 +1,2 @@
+ERROR: UnusedPrivateProperty - input.hack:4:17 - Unused private property A::$reported
+ERROR: UnusedPrivateProperty - input.hack:19:21 - Unused private property B::$reported
