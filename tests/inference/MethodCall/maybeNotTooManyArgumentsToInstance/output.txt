@@ -1,0 +1,1 @@
+ERROR: TooManyArguments - input.hack:9:1 - Too many arguments for A::fooFoo - expecting 1 but got 2

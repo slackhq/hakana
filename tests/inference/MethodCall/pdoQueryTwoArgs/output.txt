@@ -1,0 +1,1 @@
+ERROR: TooManyArguments - input.hack:2:1 - Too many arguments for PDO::query - expecting 1 but got 2

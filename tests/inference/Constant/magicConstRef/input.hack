@@ -3,7 +3,7 @@ use namespace HH\Lib\{Dict, Vec};
 final class Codegen {
     const string FOO = 'foo';
     public static function forPath(string $foo): this {}
-    public function bar(): void {}
+    public function bar(string $_s): void {}
 }
 
 <<__EntryPoint>>

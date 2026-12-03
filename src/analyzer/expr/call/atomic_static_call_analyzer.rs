@@ -210,6 +210,16 @@ fn handle_static_call_on_named_objects(
     // Retain only classes that have the method
     classlike_names.retain(|n| codebase.method_exists(n, &method_name));
 
+    // A member that another member of the intersection extends adds nothing:
+    // the more specific member's method overrides it, possibly with a wider
+    // signature (`$x is Base` then `$x is Child`).
+    let classlike_names_with_method = classlike_names.clone();
+    classlike_names.retain(|classlike_name| {
+        !classlike_names_with_method.iter().any(|other| {
+            other != classlike_name && codebase.class_extends_or_implements(other, classlike_name)
+        })
+    });
+
     if classlike_names.is_empty() {
         analysis_data.maybe_add_issue(
             Issue::new(

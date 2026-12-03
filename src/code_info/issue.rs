@@ -124,6 +124,7 @@ pub enum IssueKind {
     InvalidSecurityAnnotation,
     TestOnlyCall,
     TooFewArguments,
+    TooManyArguments,
     UndefinedIntArrayOffset,
     UndefinedStringArrayOffset,
     UndefinedVariable,

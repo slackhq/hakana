@@ -1,0 +1,5 @@
+ERROR: TooManyArguments - input.hack:18:2 - Too many arguments for takes_two - expecting 2 but got 3
+ERROR: TooManyArguments - input.hack:22:2 - Too many arguments for takes_named - expecting 1 but got 2
+ERROR: TooManyArguments - input.hack:24:2 - Too many arguments for Parser::__construct - expecting 1 but got 2
+ERROR: TooManyArguments - input.hack:25:2 - Too many arguments for Parser::run - expecting 1 but got 2
+ERROR: TooManyArguments - input.hack:28:2 - Too many arguments for closure - expecting 1 but got 2

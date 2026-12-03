@@ -781,6 +781,52 @@ pub(crate) fn check_arguments_match(
         }
     }
 
+    // Check for TooManyArguments: more positional arguments than positional
+    // parameters, when no variadic parameter takes the rest
+    if !function_params
+        .iter()
+        .any(|param| param.is_variadic || param.is_splat)
+    {
+        let positional_params = function_params
+            .iter()
+            .filter(|param| !param.is_named)
+            .count();
+        let positional_args = args
+            .iter()
+            .filter(|arg| !matches!(arg, aast::Argument::Anamed(..)))
+            .count()
+            + usize::from(unpacked_arg.is_some());
+
+        if positional_args > positional_params {
+            let interner = statements_analyzer.interner;
+            let function_name = match functionlike_id {
+                FunctionLikeIdentifier::Function(fn_name) => interner.lookup(fn_name).to_string(),
+                FunctionLikeIdentifier::Method(fq_classlike_name, method_name) => {
+                    format!(
+                        "{}::{}",
+                        interner.lookup(fq_classlike_name),
+                        interner.lookup(method_name)
+                    )
+                }
+                FunctionLikeIdentifier::Closure(..) => "closure".to_string(),
+            };
+
+            analysis_data.maybe_add_issue(
+                Issue::new(
+                    IssueKind::TooManyArguments,
+                    format!(
+                        "Too many arguments for {} - expecting {} but got {}",
+                        function_name, positional_params, positional_args
+                    ),
+                    statements_analyzer.get_hpos(function_call_pos),
+                    &context.function_context.calling_functionlike_id,
+                ),
+                statements_analyzer.get_config(),
+                statements_analyzer.get_file_path_actual(),
+            );
+        }
+    }
+
     // Check for named argument issues
     check_named_arguments(
         statements_analyzer,

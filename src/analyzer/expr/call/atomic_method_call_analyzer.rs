@@ -251,6 +251,17 @@ pub(crate) fn handle_method_call_on_named_object(
 
         classlike_names.retain(|n| codebase.method_exists(n, &method_name));
 
+        // A member that another member of the intersection extends adds nothing:
+        // the more specific member's method overrides it, possibly with a wider
+        // signature (`$x is Base` then `$x is Child`).
+        let classlike_names_with_method = classlike_names.clone();
+        classlike_names.retain(|classlike_name| {
+            !classlike_names_with_method.iter().any(|other| {
+                other != classlike_name
+                    && codebase.class_extends_or_implements(other, classlike_name)
+            })
+        });
+
         if classlike_names.is_empty() {
             return handle_nonexistent_method(
                 analysis_data,

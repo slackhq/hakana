@@ -816,6 +816,7 @@ fn hack_error_covers_issue(hack_error: isize, issue_kind: &IssueKind) -> bool {
         ),
         4107 => matches!(issue_kind, IssueKind::NonExistentFunction),
         4104 => matches!(issue_kind, IssueKind::TooFewArguments),
+        4105 => matches!(issue_kind, IssueKind::TooManyArguments),
         4019 => matches!(issue_kind, IssueKind::NonExhaustiveSwitchStatement),
         4489 => matches!(
             issue_kind,
