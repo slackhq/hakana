@@ -1,0 +1,5 @@
+ERROR: InvalidPropertyAssignmentValue - input.hack:8:19 - Property Slackfill::$no_default is marked <<Hakana\NotSerialized>>, so it must be nullable and default to null
+ERROR: InvalidPropertyAssignmentValue - input.hack:11:18 - Property Slackfill::$not_nullable is marked <<Hakana\NotSerialized>>, so it must be nullable and default to null
+ERROR: InvalidPropertyAssignmentValue - input.hack:17:46 - Property Slackfill::$promoted is marked <<Hakana\NotSerialized>>, so a constructor can't set it
+ERROR: InvalidPropertyAssignmentValue - input.hack:19:10 - Property Slackfill::$not_nullable is marked <<Hakana\NotSerialized>>, so a constructor can't set it
+ERROR: InvalidPropertyAssignmentValue - input.hack:20:10 - Property Slackfill::$set_in_constructor is marked <<Hakana\NotSerialized>>, so a constructor can't set it

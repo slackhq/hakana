@@ -503,6 +503,31 @@ pub(crate) fn analyze_atomic_assignment(
         codebase.get_declaring_class_for_property(&fq_class_name, &prop_name);
 
     if let Some(property_storage) = codebase.get_property_storage(&fq_class_name, &prop_name) {
+        // `<<Hakana\NotSerialized>>` promises the property holds nothing when the
+        // object is serialized; objects are typically serialized straight after
+        // construction, so a constructor (or a promoted parameter) can't set it.
+        if property_storage.not_serialized
+            && matches!(
+                context.function_context.calling_functionlike_id,
+                Some(FunctionLikeIdentifier::Method(_, StrId::CONSTRUCT))
+            )
+        {
+            analysis_data.maybe_add_issue(
+                Issue::new(
+                    IssueKind::InvalidPropertyAssignmentValue,
+                    format!(
+                        "Property {}::${} is marked <<Hakana\\NotSerialized>>, so a constructor can't set it",
+                        statements_analyzer.interner.lookup(&fq_class_name),
+                        statements_analyzer.interner.lookup(&prop_name)
+                    ),
+                    statements_analyzer.get_hpos(expr.1.pos()),
+                    &context.function_context.calling_functionlike_id,
+                ),
+                statements_analyzer.get_config(),
+                statements_analyzer.get_file_path_actual(),
+            );
+        }
+
         // The parser turns a promoted parameter into an assignment positioned at
         // the parameter. That one is not a use of the property, but any other
         // write is: removing the property would leave it dangling.

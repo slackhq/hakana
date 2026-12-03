@@ -275,6 +275,34 @@ impl<'a> ClassLikeAnalyzer<'a> {
         }
 
         for var in stmt.vars.iter() {
+            // `<<Hakana\NotSerialized>>` promises the property holds nothing when
+            // the object is serialized, so it has to start out null.
+            if let Some(property_name) = statements_analyzer.interner.get(var.id.1)
+                && let Some(property_info) = classlike_storage.properties.get(&property_name)
+                && property_info.not_serialized
+                && !property_info.is_promoted
+                && (!property_info.type_.is_nullable()
+                    || !var
+                        .expr
+                        .as_ref()
+                        .is_some_and(|default| matches!(default.2, aast::Expr_::Null)))
+            {
+                analysis_data.maybe_add_issue(
+                    Issue::new(
+                        IssueKind::InvalidPropertyAssignmentValue,
+                        format!(
+                            "Property {}::${} is marked <<Hakana\\NotSerialized>>, so it must be nullable and default to null",
+                            statements_analyzer.interner.lookup(&name),
+                            var.id.1
+                        ),
+                        statements_analyzer.get_hpos(&var.id.0),
+                        &Some(FunctionLikeIdentifier::Method(name, property_name)),
+                    ),
+                    statements_analyzer.get_config(),
+                    statements_analyzer.get_file_path_actual(),
+                );
+            }
+
             if let Some(default) = &var.expr {
                 expression_analyzer::analyze(
                     statements_analyzer,

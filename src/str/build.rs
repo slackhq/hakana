@@ -290,6 +290,7 @@ fn main() -> Result<()> {
         "Hakana\\IgnoreNoreturnCalls",
         "Hakana\\Immutable",
         "Hakana\\MustUse",
+        "Hakana\\NotSerialized",
         "Hakana\\NotTestOnly",
         "Hakana\\OnlyUsedInTests",
         "Hakana\\RequestHandler",
