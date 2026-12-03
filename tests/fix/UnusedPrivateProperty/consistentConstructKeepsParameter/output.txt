@@ -1,6 +1,6 @@
 <<__ConsistentConstruct>>
 abstract class UserAction {
-    public function __construct(private int $ctx, protected string $user) {}
+    public function __construct(int $ctx, protected string $user) {}
 
     public function user(): string {
         return $this->user;

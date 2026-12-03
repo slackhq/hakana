@@ -199,6 +199,14 @@ fn plan_class(
     let function = Function::find(cst, constructor)?;
     function.body?;
 
+    // Another constructor signature has to agree with this one, so no
+    // parameter can be removed: an unused property is demoted instead.
+    let signature_is_fixed = classlike.preserve_constructor_signature
+        || classlike
+            .overridden_method_ids
+            .get(&StrId::CONSTRUCT)
+            .is_some_and(|parents| !parents.is_empty());
+
     let mut demoted = vec![];
     let mut removed = vec![];
     for candidate in candidates {
@@ -213,7 +221,7 @@ fn plan_class(
             continue;
         }
         function.param(cst, index, &variable)?;
-        if function.body_mentions(cst, &variable) {
+        if signature_is_fixed || function.body_mentions(cst, &variable) {
             demoted.push((index, candidate.property));
         } else if !function.header_mentions(cst, &variable)? {
             removed.push((index, candidate.property));
