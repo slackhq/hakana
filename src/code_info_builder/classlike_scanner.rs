@@ -1035,6 +1035,8 @@ fn visit_xhp_attribute(
         soft_readonly: false,
         is_promoted: false,
         is_internal: false,
+        not_serialized: false,
+        attributes: vec![],
         suppressed_issues: None,
     };
 
@@ -1381,6 +1383,16 @@ fn visit_property_declaration(
         }
     }
 
+    let property_attributes = property_node
+        .user_attributes
+        .iter()
+        .filter_map(|user_attribute| {
+            resolved_names
+                .get(&(user_attribute.name.0.start_offset() as u32))
+                .copied()
+        })
+        .collect::<Vec<_>>();
+
     let property_storage = PropertyInfo {
         is_static: property_node.is_static,
         visibility: match property_node.visibility {
@@ -1402,6 +1414,8 @@ fn visit_property_declaration(
         soft_readonly: false,
         is_promoted: false,
         is_internal: matches!(property_node.visibility, aast::Visibility::Internal),
+        not_serialized: property_attributes.contains(&StrId::HAKANA_NOT_SERIALIZED),
+        attributes: property_attributes,
         suppressed_issues: if suppressed_issues.is_empty() {
             None
         } else {

@@ -392,6 +392,16 @@ fn populate_classlike_storage(
         symbol_references.add_symbol_reference_to_symbol(storage.name, attribute_info.name, true);
     }
 
+    for (property_name, property_info) in &storage.properties {
+        for attribute in &property_info.attributes {
+            symbol_references.add_class_member_reference_to_symbol(
+                (storage.name, *property_name),
+                *attribute,
+                true,
+            );
+        }
+    }
+
     for property_id in storage.properties.keys() {
         storage
             .declaring_property_ids

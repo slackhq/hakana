@@ -1,3 +1,4 @@
+use hakana_str::StrId;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
@@ -38,6 +39,13 @@ pub struct PropertyInfo {
     pub is_promoted: bool,
 
     pub is_internal: bool,
+
+    /// `<<Hakana\NotSerialized>>`: holds nothing when the object is serialized,
+    /// so it is left out of serialization manifests
+    pub not_serialized: bool,
+
+    /// The user attributes on the property, so that their classes count as used
+    pub attributes: Vec<StrId>,
 
     #[cfg_attr(feature = "memory-profile", allocative(visit = hakana_str::memory_profile::option_hash_map))]
     pub suppressed_issues: Option<FxHashMap<IssueKind, HPos>>,
