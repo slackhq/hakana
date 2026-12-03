@@ -3,7 +3,7 @@ use hakana_code_info::codebase_info::CodebaseInfo;
 use hakana_code_info::functionlike_info::FunctionLikeInfo;
 use hakana_code_info::member_visibility::MemberVisibility;
 use hakana_code_info::method_identifier::MethodIdentifier;
-use hakana_code_info::t_atomic::{DictKey, TAtomic, TGenericParam};
+use hakana_code_info::t_atomic::{DictKey, TAtomic, TGenericParam, TNamedObject};
 use hakana_code_info::t_union::TUnion;
 use hakana_code_info::ttype::comparison::union_type_comparator;
 use hakana_code_info::ttype::{get_int, get_void};
@@ -292,6 +292,14 @@ pub(crate) fn analyze(
     }
 
     match name {
+        StrId::GET_OBJECT_VARS if expr.2.len() == 1 => {
+            add_get_object_vars_references(
+                statements_analyzer,
+                expr.2[0].to_expr_ref(),
+                analysis_data,
+                context,
+            );
+        }
         StrId::LEGACY_IS_TRUTHY if expr.2.len() == 1 => {
             crate::truthiness::check_legacy_is_truthy(
                 statements_analyzer,
@@ -1184,5 +1192,53 @@ fn check_php_standard_library(
             statements_analyzer.get_config(),
             statements_analyzer.get_file_path_actual(),
         );
+    }
+}
+
+/// `get_object_vars($object)` reads every property of `$object` the calling
+/// scope can see, of whichever class it turns out to be: the public and
+/// protected properties of its class and of every subclass, and the private
+/// ones of the calling class. A property read only that way (such as a job
+/// handler's `$args`, which `JobHandler` reads through `get_object_vars($this)`)
+/// is used.
+fn add_get_object_vars_references(
+    statements_analyzer: &StatementsAnalyzer,
+    object_expr: &aast::Expr,
+    analysis_data: &mut FunctionAnalysisData,
+    context: &BlockContext,
+) {
+    let Some(object_type) = analysis_data.get_expr_type(object_expr.pos()).cloned() else {
+        return;
+    };
+    let codebase = statements_analyzer.codebase;
+    let calling_class = context.function_context.calling_class;
+
+    for atomic in &object_type.types {
+        let TAtomic::TNamedObject(TNamedObject { name, .. }) = atomic else {
+            continue;
+        };
+        let mut classes = codebase.get_all_descendants(name);
+        classes.insert(*name);
+
+        for class in classes {
+            let Some(classlike_info) = codebase.classlike_infos.get(&class) else {
+                continue;
+            };
+            for (property_name, property_info) in &classlike_info.properties {
+                if property_info.is_static
+                    || (matches!(property_info.visibility, MemberVisibility::Private)
+                        && calling_class != Some(class))
+                {
+                    continue;
+                }
+                analysis_data
+                    .symbol_references
+                    .add_reference_to_class_property(
+                        &context.function_context,
+                        (class, *property_name),
+                        false,
+                    );
+            }
+        }
     }
 }

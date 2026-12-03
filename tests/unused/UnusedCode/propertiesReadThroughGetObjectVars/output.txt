@@ -1,0 +1,2 @@
+ERROR: UnusedPrivateProperty - input.hack:14:18 - Unused private property SendHandler::$private_unused
+ERROR: UnusedPublicOrProtectedProperty - input.hack:19:41 - Unused public or protected property Unrelated::$never_read
