@@ -987,6 +987,41 @@ fn is_method_referenced_somewhere_else(
     ) {
         return true;
     }
+
+    // A call on an ancestor that doesn't declare the method (a suppressed
+    // NonExistentMethod) still reaches this class's method at runtime.
+    if classlike_info
+        .all_parent_classes
+        .iter()
+        .chain(classlike_info.all_parent_interfaces.iter())
+        .any(|ancestor| referenced_symbols_and_members.contains(&(*ancestor, *method_name_ptr)))
+    {
+        return true;
+    }
+
+    // An override of a method no known ancestor declares may override a native
+    // method that the stubs leave out, which the runtime can call.
+    if codebase
+        .functionlike_infos
+        .get(&(*classlike_name, *method_name_ptr))
+        .is_some_and(|method| method.overriding)
+        && !classlike_info
+            .overridden_method_ids
+            .contains_key(method_name_ptr)
+        && classlike_info
+            .all_parent_classes
+            .iter()
+            .chain(classlike_info.all_parent_interfaces.iter())
+            .any(|ancestor| {
+                codebase
+                    .classlike_infos
+                    .get(ancestor)
+                    .is_some_and(|info| !info.user_defined)
+            })
+    {
+        return true;
+    }
+
     for descendant_classlike in codebase.get_all_descendants(classlike_name) {
         if let Some(descendant_classlike_storage) =
             codebase.classlike_infos.get(&descendant_classlike)
