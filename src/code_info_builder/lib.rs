@@ -65,6 +65,7 @@ struct Scanner<'a> {
     /// The type parameters of the function being visited, for the closures in its body:
     /// the function itself is only added to the codebase once its body has been visited.
     function_template_types: Vec<(StrId, Vec<(GenericParent, Arc<TUnion>)>)>,
+    function_where_constraints: Vec<(StrId, TUnion)>,
     ast_nodes: Vec<DefSignatureNode>,
     uses: Uses,
     shape_type_constants: FxHashMap<StrId, ShapeTypeConstant>,
@@ -749,10 +750,12 @@ impl<'ast> Visitor<'ast> for Scanner<'_> {
 
         c.function_name = Some(name);
         self.function_template_types = functionlike_storage.template_types.clone();
+        self.function_where_constraints = functionlike_storage.where_constraints.clone();
 
         let result = f.recurse(c, self);
 
         self.function_template_types = vec![];
+        self.function_where_constraints = vec![];
 
         if c.has_yield {
             functionlike_storage.has_yield = true;
@@ -941,6 +944,26 @@ impl<'a> Scanner<'a> {
             &self.file_source,
             self.user_defined,
         );
+
+        // a closure is also bound by the `where` constraints of the function or method
+        // it is in, since it refers to the same type parameters
+        if name.is_none() {
+            if c.function_name.is_some() {
+                functionlike_storage
+                    .where_constraints
+                    .extend(self.function_where_constraints.iter().cloned());
+            } else if let (Some(parent_class_id), Some(parent_method_id)) =
+                (&c.classlike_name, &c.member_name)
+                && let Some(parent_method_storage) = self
+                    .codebase
+                    .functionlike_infos
+                    .get(&(*parent_class_id, *parent_method_id))
+            {
+                functionlike_storage
+                    .where_constraints
+                    .extend(parent_method_storage.where_constraints.iter().cloned());
+            }
+        }
 
         functionlike_storage.is_production_code &= self.file_source.is_production_code;
         functionlike_storage.is_test_only_code |= !self.file_source.is_production_code;
@@ -1257,6 +1280,7 @@ pub fn collect_info_for_aast(
         all_custom_issues,
         closure_refs: vec![],
         function_template_types: vec![],
+        function_where_constraints: vec![],
         ast_nodes: Vec::new(),
         uses,
         shape_type_constants: FxHashMap::default(),

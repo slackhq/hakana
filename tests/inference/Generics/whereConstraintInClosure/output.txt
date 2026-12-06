@@ -1,0 +1,1 @@
+ERROR: InvalidReturnStatement - input.hack:25:30 - The type TA:Box does not match the declared return type TB:Box for Box::unconstrained
