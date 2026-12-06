@@ -1,0 +1,4 @@
+ERROR: PossiblyInvalidArgument - input.hack:23:12 - Argument 1 of expect_B expects vec<type-alias(A)>, possibly different type int|vec<type-alias(A)> provided
+ERROR: InvalidArgument - input.hack:27:12 - Argument 1 of expect_B expects vec<type-alias(A)>, different type int provided
+ERROR: PossiblyInvalidArgument - input.hack:40:12 - Argument 1 of expect_A expects int|vec<type-alias(A)>, possibly different type vec<string> provided
+ERROR: PossiblyInvalidArgument - input.hack:41:12 - Argument 1 of expect_B expects vec<type-alias(A)>, possibly different type vec<string> provided

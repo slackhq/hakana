@@ -1,0 +1,4 @@
+ERROR: PossiblyInvalidArgument - input.hack:22:11 - Argument 1 of takes_a expects int|vec<type-alias(A)>, possibly different type int|string|vec<type-alias(Wider)> provided
+ERROR: PossiblyInvalidArgument - input.hack:25:15 - Argument 1 of takes_other expects string|vec<type-alias(Other)>, possibly different type int|vec<type-alias(A)> provided
+ERROR: LessSpecificArgument - input.hack:37:14 - Argument 1 of takes_ints expects ?tuple(int, type-alias(Lst<int>)), parent type ?tuple(arraykey, type-alias(Lst<arraykey>)) provided
+ERROR: InvalidArgument - input.hack:39:14 - Argument 1 of takes_ints expects ?tuple(int, type-alias(Lst<int>)), different type tuple(int(1), tuple(string(a), null)) provided

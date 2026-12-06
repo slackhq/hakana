@@ -46,6 +46,16 @@ pub struct TypeDefinitionInfo {
 
     pub attributes: Vec<AttributeInfo>,
 
+    /// Declared with `case type`
+    pub is_case_type: bool,
+
+    /// The alias's definition refers back to the alias, directly or through
+    /// other aliases and type constants: `case type Tree = vec<Tree> | int`.
+    /// Derived from the whole codebase by `populate_codebase`, which works it
+    /// out again whenever the codebase changes.
+    #[serde(skip)]
+    pub is_recursive: bool,
+
     /// What this alias expands to, worked out on first use during analysis.
     /// Derived from the whole codebase, so it is neither cached on disk nor
     /// copied, and `populate_codebase` clears it whenever the codebase changes.

@@ -1,0 +1,2 @@
+ERROR: InvalidReturnStatement - input.hack:37:10 - The type shape('children' => tuple(shape('children' => vec<nothing>, 'data' => int(1))), 'data' => string(root)) does not match the declared return type ?shape('children' => vec<type-alias(Forest<string>)>, 'data' => string) for make_bad
+ERROR: InvalidReturnStatement - input.hack:55:12 - The type int does not match the declared return type string for wrong_data

@@ -4,7 +4,7 @@ use crate::t_atomic::{DictKey, TDict, TGenericParam, TNamedObject, TVec};
 use crate::ttype::{
     get_arrayish_params, get_value_param,
     template::standin_type_replacer,
-    type_expander::{self, TypeExpansionOptions},
+    type_expander::{self, TypeExpansionOptions, UnrollingFor, UnrollingGuard},
     wrap_atomic,
 };
 use crate::{class_constant_info::ConstantInfo, codebase_info::CodebaseInfo, t_atomic::TAtomic};
@@ -55,6 +55,50 @@ pub fn is_contained_by(
             inside_assertion,
             atomic_comparison_result,
         );
+    }
+
+    // A reference to a recursive alias (`case type Tree = vec<Tree> | int`)
+    // stands for the alias's definition. Two references to the same alias
+    // are compared by their type arguments, further down.
+    if (type_expander::is_alias_reference(container_type_part)
+        || type_expander::is_alias_reference(input_type_part))
+        && !matches!(
+            (input_type_part, container_type_part),
+            (
+                TAtomic::TTypeAlias { name: input_name, .. },
+                TAtomic::TTypeAlias { name: container_name, .. },
+            ) if input_name == container_name
+        )
+    {
+        if let Some(unrolled_container) =
+            type_expander::unroll_alias_reference(codebase, file_path, container_type_part)
+        {
+            return union_type_comparator::is_contained_by(
+                codebase,
+                file_path,
+                &wrap_atomic(input_type_part.clone()),
+                &unrolled_container,
+                false,
+                false,
+                inside_assertion,
+                atomic_comparison_result,
+            );
+        }
+
+        if let Some(unrolled_input) =
+            type_expander::unroll_alias_reference(codebase, file_path, input_type_part)
+        {
+            return unrolled_input.types.iter().all(|unrolled_atomic| {
+                is_contained_by(
+                    codebase,
+                    file_path,
+                    unrolled_atomic,
+                    container_type_part,
+                    inside_assertion,
+                    atomic_comparison_result,
+                )
+            });
+        }
     }
 
     // Handle TObjectIntersection as input: A&B is contained by C if any type in the intersection is contained by C
@@ -979,6 +1023,37 @@ pub(crate) fn can_be_identical<'a>(
             as_type,
             options,
         );
+    }
+
+    // A reference to a recursive alias overlaps whatever a member of the
+    // alias overlaps.
+    for (reference, other, reference_is_first) in [
+        (type1_part, type2_part, true),
+        (type2_part, type1_part, false),
+    ] {
+        if let Some(unrolled) =
+            type_expander::unroll_alias_reference(codebase, file_path, reference)
+        {
+            let Some(_guard) = UnrollingGuard::enter(
+                UnrollingFor::Overlap,
+                std::slice::from_ref(type1_part),
+                std::slice::from_ref(type2_part),
+            ) else {
+                return true;
+            };
+
+            let other = wrap_atomic(other.clone());
+
+            return if reference_is_first {
+                union_type_comparator::can_types_overlap(
+                    codebase, file_path, &unrolled, &other, options,
+                )
+            } else {
+                union_type_comparator::can_types_overlap(
+                    codebase, file_path, &other, &unrolled, options,
+                )
+            };
+        }
     }
 
     // Keep all alternatives of an alias's underlying type, not just its first

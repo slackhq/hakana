@@ -9,8 +9,8 @@ use hakana_code_info::functionlike_info::FunctionLikeInfo;
 use hakana_code_info::member_visibility::MemberVisibility;
 use hakana_code_info::property_info::PropertyKind;
 use hakana_code_info::symbol_references::{ReferenceSource, SymbolReferences};
-use hakana_code_info::t_atomic::{TAtomic, TGenericParam, populate_atomic_type};
-use hakana_code_info::t_union::{TUnion, populate_union_type};
+use hakana_code_info::t_atomic::{TAtomic, TGenericParam, TNamedObject, populate_atomic_type};
+use hakana_code_info::t_union::{HasTypeNodes, TUnion, TypeNode, populate_union_type};
 use hakana_str::{Interner, StrId};
 use indexmap::IndexMap;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -188,6 +188,8 @@ pub fn populate_codebase(
             );
         }
     }
+
+    mark_recursive_type_aliases(codebase);
 
     for (name, constant) in codebase.constant_infos.iter_mut() {
         if let Some(provided_type) = constant.provided_type.as_mut() {
@@ -1202,4 +1204,162 @@ fn extend_type_inner(
     }
 
     TUnion::new(extended_types)
+}
+
+/// Finds the type aliases whose definitions refer back to themselves
+/// (`case type Tree = vec<Tree> | int`), directly or through other aliases
+/// and type constants. Type expansion has to know them: it would never finish
+/// expanding one.
+fn mark_recursive_type_aliases(codebase: &mut CodebaseInfo) {
+    // Few aliases mention another alias at all, so most never reach the graph
+    let mut referenced_aliases: FxHashMap<StrId, Vec<StrId>> = FxHashMap::default();
+
+    for (name, type_alias) in &codebase.type_definitions {
+        let mut references = vec![];
+        let mut seen_type_constants = FxHashSet::default();
+
+        collect_alias_references(
+            &type_alias.actual_type,
+            codebase,
+            &mut references,
+            &mut seen_type_constants,
+        );
+
+        if !references.is_empty() {
+            referenced_aliases.insert(*name, references);
+        }
+    }
+
+    let mut recursive_aliases = FxHashSet::default();
+
+    // Tarjan's strongly connected components, without recursion: an alias is
+    // recursive if its component has another member, or if it names itself.
+    let mut next_index = 0usize;
+    let mut indexes: FxHashMap<StrId, (usize, usize)> = FxHashMap::default();
+    let mut component_stack: Vec<StrId> = vec![];
+    let mut on_component_stack: FxHashSet<StrId> = FxHashSet::default();
+
+    for root in referenced_aliases.keys() {
+        if indexes.contains_key(root) {
+            continue;
+        }
+
+        let mut work: Vec<(StrId, usize)> = vec![(*root, 0)];
+
+        while let Some((alias, next_reference)) = work.pop() {
+            if next_reference == 0 {
+                indexes.insert(alias, (next_index, next_index));
+                next_index += 1;
+                component_stack.push(alias);
+                on_component_stack.insert(alias);
+            }
+
+            let references = referenced_aliases
+                .get(&alias)
+                .map(|references| references.as_slice())
+                .unwrap_or_default();
+
+            if let Some(reference) = references.get(next_reference) {
+                work.push((alias, next_reference + 1));
+
+                if let Some((reference_index, _)) = indexes.get(reference).copied() {
+                    if on_component_stack.contains(reference) {
+                        let entry = indexes.get_mut(&alias).unwrap();
+                        entry.1 = entry.1.min(reference_index);
+                    }
+                } else {
+                    work.push((*reference, 0));
+                }
+
+                continue;
+            }
+
+            let (index, low_link) = indexes[&alias];
+
+            if let Some((parent, _)) = work.last() {
+                let entry = indexes.get_mut(parent).unwrap();
+                entry.1 = entry.1.min(low_link);
+            }
+
+            if low_link == index {
+                let mut component = vec![];
+
+                while let Some(member) = component_stack.pop() {
+                    on_component_stack.remove(&member);
+                    component.push(member);
+
+                    if member == alias {
+                        break;
+                    }
+                }
+
+                if component.len() > 1 || references.contains(&alias) {
+                    recursive_aliases.extend(component);
+                }
+            }
+        }
+    }
+
+    for (name, type_alias) in codebase.type_definitions.iter_mut() {
+        type_alias.is_recursive = recursive_aliases.contains(name);
+    }
+}
+
+/// The type aliases a type mentions, at any depth, looking through the type
+/// constants it mentions (`case type Lst = ?Cons::T`).
+fn collect_alias_references(
+    union: &TUnion,
+    codebase: &CodebaseInfo,
+    references: &mut Vec<StrId>,
+    seen_type_constants: &mut FxHashSet<(StrId, StrId)>,
+) {
+    let mut nodes = vec![TypeNode::Union(union)];
+
+    while let Some(node) = nodes.pop() {
+        if let TypeNode::Atomic(atomic) = &node {
+            match atomic {
+                TAtomic::TTypeAlias { name, .. } | TAtomic::TReference { name, .. } => {
+                    if codebase.type_definitions.contains_key(name) && !references.contains(name) {
+                        references.push(*name);
+                    }
+                }
+                TAtomic::TClassTypeConstant {
+                    class_type,
+                    member_name,
+                    ..
+                } => {
+                    if let TAtomic::TNamedObject(TNamedObject {
+                        name: class_name, ..
+                    })
+                    | TAtomic::TReference {
+                        name: class_name, ..
+                    } = &**class_type
+                        && seen_type_constants.insert((*class_name, *member_name))
+                        && let Some(
+                            ClassConstantType::Concrete(constant_type)
+                            | ClassConstantType::Abstract(Some(constant_type)),
+                        ) = codebase
+                            .classlike_infos
+                            .get(class_name)
+                            .and_then(|classlike_info| {
+                                classlike_info.type_constants.get(member_name)
+                            })
+                    {
+                        collect_alias_references(
+                            constant_type,
+                            codebase,
+                            references,
+                            seen_type_constants,
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        match node {
+            TypeNode::Union(union) => union.push_child_nodes(&mut nodes),
+            TypeNode::Atomic(atomic) => atomic.push_child_nodes(&mut nodes),
+        }
+    }
 }

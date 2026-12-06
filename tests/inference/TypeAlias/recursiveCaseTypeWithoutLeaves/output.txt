@@ -1,0 +1,1 @@
+ERROR: InvalidReturnStatement - input.hack:50:10 - The type tuple(vec<nothing>, tuple(tuple(int(1)))) does not match the declared return type vec<type-alias(A)> for not_a_tree

@@ -1,0 +1,3 @@
+ERROR: InvalidReturnStatement - input.hack:72:10 - The type shape('when' => DateTime) does not match the declared return type dict<string, type-alias(JsonValue)>|null|scalar|vec<type-alias(JsonValue)> for make_bad
+ERROR: PossiblyInvalidArgument - input.hack:78:16 - Argument 1 of takes_string expects string, possibly different type dict<string, type-alias(JsonValue)>|null|scalar|vec<type-alias(JsonValue)> provided
+ERROR: PossiblyInvalidArgument - input.hack:81:20 - Argument 1 of takes_string expects string, possibly different type dict<string, type-alias(JsonValue)>|null|scalar|vec<type-alias(JsonValue)> provided

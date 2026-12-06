@@ -479,6 +479,8 @@ impl<'ast> Visitor<'ast> for Scanner<'_> {
             location: definition_location,
             user_defined: self.user_defined,
             attributes,
+            is_case_type: matches!(typedef.assignment, aast::TypedefAssignment::CaseType(..)),
+            is_recursive: false,
             expansions: Default::default(),
         };
 

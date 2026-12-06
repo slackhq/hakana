@@ -10,11 +10,16 @@ use crate::statements_analyzer::StatementsAnalyzer;
 use crate::stmt_analyzer::AnalysisError;
 use crate::{expression_analyzer, stmt_analyzer};
 use hakana_code_info::analysis_result::AnalysisResult;
+use hakana_code_info::classlike_info::ClassConstantType;
+use hakana_code_info::codebase_info::CodebaseInfo;
 use hakana_code_info::function_context::FunctionContext;
 use hakana_code_info::issue::{Issue, IssueKind};
+use hakana_code_info::t_atomic::{TAtomic, TNamedObject};
+use hakana_code_info::t_union::TUnion;
 use hakana_parser::aast;
 use hakana_reflector::typehint_resolver::get_type_references_from_hint;
 use hakana_str::StrId;
+use rustc_hash::FxHashSet;
 
 pub(crate) fn analyze(
     scope_analyzer: &dyn ScopeAnalyzer,
@@ -58,6 +63,35 @@ pub(crate) fn analyze(
             }
         }
         aast::Def::Typedef(boxed) => {
+            let codebase = statements_analyzer.codebase;
+
+            // `case type A = ?A`: a case type may refer to itself inside
+            // another type (`vec<A>`, a shape, a tuple), which is something a
+            // value can be checked for. As one of its own members it is not.
+            if let Some(type_name) = statements_analyzer
+                .file_analyzer
+                .resolved_names
+                .get(&(boxed.name.pos().start_offset() as u32))
+                && let Some(type_definition) = codebase.type_definitions.get(type_name)
+                && type_definition.is_case_type
+                && type_definition.is_recursive
+                && is_member_of_itself(codebase, type_name, &type_definition.actual_type)
+            {
+                analysis_data.maybe_add_issue(
+                    Issue::new(
+                        IssueKind::InvalidRecursiveType,
+                        format!(
+                            "This recursive case type is not supported. {} should not be at the top-level.",
+                            statements_analyzer.interner.lookup(type_name)
+                        ),
+                        statements_analyzer.get_hpos(boxed.name.pos()),
+                        &None,
+                    ),
+                    statements_analyzer.get_config(),
+                    statements_analyzer.get_file_path_actual(),
+                );
+            }
+
             // Collect goto-definition locations for types referenced in the typedef
             if statements_analyzer
                 .get_config()
@@ -161,4 +195,54 @@ pub(crate) fn analyze(
     }
 
     Ok(())
+}
+
+/// Whether a type alias is one of the types its own definition is a union
+/// of, looking through the aliases and type constants that are.
+fn is_member_of_itself(codebase: &CodebaseInfo, type_name: &StrId, definition: &TUnion) -> bool {
+    let mut seen_aliases = FxHashSet::default();
+    let mut seen_type_constants = FxHashSet::default();
+    let mut members = definition.types.iter().collect::<Vec<_>>();
+
+    while let Some(member) = members.pop() {
+        match member {
+            TAtomic::TTypeAlias { name, .. } | TAtomic::TReference { name, .. } => {
+                if name == type_name {
+                    return true;
+                }
+
+                if seen_aliases.insert(*name)
+                    && let Some(member_definition) = codebase.type_definitions.get(name)
+                {
+                    members.extend(member_definition.actual_type.types.iter());
+                }
+            }
+            TAtomic::TClassTypeConstant {
+                class_type,
+                member_name,
+                ..
+            } => {
+                if let TAtomic::TNamedObject(TNamedObject {
+                    name: class_name, ..
+                })
+                | TAtomic::TReference {
+                    name: class_name, ..
+                } = &**class_type
+                    && seen_type_constants.insert((*class_name, *member_name))
+                    && let Some(
+                        ClassConstantType::Concrete(constant_type)
+                        | ClassConstantType::Abstract(Some(constant_type)),
+                    ) = codebase
+                        .classlike_infos
+                        .get(class_name)
+                        .and_then(|classlike_info| classlike_info.type_constants.get(member_name))
+                {
+                    members.extend(constant_type.types.iter());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    false
 }

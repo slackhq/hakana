@@ -49,6 +49,7 @@ pub enum IssueKind {
     InvalidHackFile,
     InvalidMethodCall,
     InvalidPropertyAssignmentValue,
+    InvalidRecursiveType,
     InvalidReturnStatement,
     InvalidTypeAssertionAnnotation,
     LargeTypeExpansion,

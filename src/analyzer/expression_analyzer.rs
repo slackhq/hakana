@@ -33,7 +33,7 @@ use hakana_code_info::issue::{Issue, IssueKind};
 use hakana_code_info::method_identifier::MethodIdentifier;
 use hakana_code_info::t_atomic::{TAtomic, TNamedObject};
 use hakana_code_info::t_union::TUnion;
-use hakana_code_info::ttype::type_expander::get_closure_from_id;
+use hakana_code_info::ttype::type_expander::{self, get_closure_from_id};
 use hakana_code_info::ttype::{
     get_bool, get_false, get_float, get_int, get_literal_int, get_literal_string, get_mixed_any,
     get_null, get_true, wrap_atomic,
@@ -708,6 +708,19 @@ pub(crate) fn analyze(
                 None,
             )?;
         }
+    }
+
+    // A value taken out of a recursive type (`$tree[0]`, for
+    // `case type Tree = vec<Tree> | int`) has the alias for a type, which
+    // stands for its definition.
+    if let Some(expr_type) = analysis_data.get_rc_expr_type(expr.pos())
+        && let Some(unrolled_type) = type_expander::unroll_alias_references(
+            statements_analyzer.codebase,
+            statements_analyzer.get_file_path(),
+            expr_type,
+        )
+    {
+        analysis_data.set_expr_type(expr.pos(), unrolled_type);
     }
 
     let newly_called = analysis_data.after_expr_hook_called.insert((

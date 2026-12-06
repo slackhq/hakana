@@ -29,7 +29,7 @@ use hakana_code_info::{
         },
         get_arraykey, get_int, get_mixed_any, get_mixed_maybe_from_loop, get_nothing, get_string,
         type_combiner,
-        type_expander::{self, TypeExpansionOptions},
+        type_expander::{self, TypeExpansionOptions, UnrollingFor, UnrollingGuard},
         wrap_atomic,
     },
     var_name::VarName,
@@ -61,6 +61,14 @@ pub fn reconcile(
     } else {
         return get_missing_type(assertion, inside_loop, codebase);
     };
+
+    // a reference to a recursive alias is narrowed as the alias's definition
+    let unrolled_var_type = type_expander::unroll_alias_references(
+        codebase,
+        statements_analyzer.get_file_path(),
+        existing_var_type,
+    );
+    let existing_var_type = unrolled_var_type.as_ref().unwrap_or(existing_var_type);
 
     // Only an issue about the assertion ever describes the type it was made
     // on, and few reconciliations raise one: describing a big type is costly.
@@ -388,6 +396,13 @@ fn intersect_union_with_atomic_noting_changes(
 ) -> Option<TUnion> {
     let mut acceptable_types = Vec::new();
 
+    let unrolled_var_type = type_expander::unroll_alias_references(
+        statements_analyzer.codebase,
+        statements_analyzer.get_file_path(),
+        existing_var_type,
+    );
+    let existing_var_type = unrolled_var_type.as_ref().unwrap_or(existing_var_type);
+
     for existing_atomic in &existing_var_type.types {
         let intersected_atomic_type = intersect_atomic_with_atomic(
             statements_analyzer,
@@ -435,6 +450,52 @@ pub(crate) fn intersect_atomic_with_atomic(
     did_remove_type: &mut bool,
 ) -> Option<TAtomic> {
     let mut atomic_comparison_results = TypeComparisonResult::new();
+
+    // A reference to a recursive alias (`case type Tree = vec<Tree> | int`)
+    // is narrowed as the alias's definition.
+    if type_1_atomic != type_2_atomic
+        && (type_expander::is_alias_reference(type_1_atomic)
+            || type_expander::is_alias_reference(type_2_atomic))
+    {
+        let codebase = statements_analyzer.codebase;
+        let file_path = statements_analyzer.get_file_path();
+
+        for (reference, other) in [
+            (type_1_atomic, type_2_atomic),
+            (type_2_atomic, type_1_atomic),
+        ] {
+            if let Some(unrolled) =
+                type_expander::unroll_alias_reference(codebase, file_path, reference)
+            {
+                // two recursive types that lead back here: nothing rules
+                // either of them out
+                let Some(_guard) = UnrollingGuard::enter(
+                    UnrollingFor::Intersection,
+                    std::slice::from_ref(type_1_atomic),
+                    std::slice::from_ref(type_2_atomic),
+                ) else {
+                    return Some(type_2_atomic.clone());
+                };
+
+                let intersection = intersect_union_with_atomic(
+                    statements_analyzer,
+                    analysis_data,
+                    &unrolled,
+                    other,
+                    pos,
+                    did_remove_type,
+                )?;
+
+                // Only one type can be returned. With several left, the type
+                // that was asked for describes them all.
+                return Some(if intersection.is_single() {
+                    intersection.get_single_owned()
+                } else {
+                    type_2_atomic.clone()
+                });
+            }
+        }
+    }
 
     match (type_1_atomic, type_2_atomic) {
         // Handle TObjectIntersection: intersecting A&B with C
@@ -2118,6 +2179,32 @@ pub(crate) fn intersect_union_with_union(
 ) -> Option<TUnion> {
     if type_1_param == type_2_param {
         return Some(type_1_param.clone());
+    }
+
+    // references to recursive aliases are narrowed as the aliases' definitions
+    let codebase = statements_analyzer.codebase;
+    let file_path = statements_analyzer.get_file_path();
+    let unrolled_type_1 = type_expander::unroll_alias_references(codebase, file_path, type_1_param);
+    let unrolled_type_2 = type_expander::unroll_alias_references(codebase, file_path, type_2_param);
+
+    if unrolled_type_1.is_some() || unrolled_type_2.is_some() {
+        // two recursive types that lead back here: nothing rules either out
+        let Some(_guard) = UnrollingGuard::enter(
+            UnrollingFor::Intersection,
+            &type_1_param.types,
+            &type_2_param.types,
+        ) else {
+            return Some(type_2_param.clone());
+        };
+
+        return intersect_union_with_union(
+            statements_analyzer,
+            analysis_data,
+            unrolled_type_1.as_ref().unwrap_or(type_1_param),
+            unrolled_type_2.as_ref().unwrap_or(type_2_param),
+            pos,
+            did_remove_type,
+        );
     }
 
     match (type_1_param.is_single(), type_2_param.is_single()) {

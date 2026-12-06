@@ -1,6 +1,11 @@
 use crate::code_location::FilePath;
 use crate::t_atomic::TGenericParam;
-use crate::ttype::{get_arrayish_params, template::TemplateBound, wrap_atomic};
+use crate::ttype::{
+    get_arrayish_params,
+    template::TemplateBound,
+    type_expander::{self, UnrollingFor, UnrollingGuard},
+    wrap_atomic,
+};
 use crate::{codebase_info::CodebaseInfo, t_atomic::TAtomic, t_union::TUnion};
 
 use super::{atomic_type_comparator, type_comparison_result::TypeComparisonResult};
@@ -110,6 +115,47 @@ pub fn is_contained_by(
                 }
             }
             TAtomic::TClassTypeConstant { .. } => continue,
+            // A reference to a recursive alias is every member of the alias,
+            // and each of them may be accepted by a different container type.
+            TAtomic::TTypeAlias {
+                name,
+                newtype: false,
+                as_type: None,
+                ..
+            } if !container_type.types.iter().any(|container_type_part| {
+                matches!(
+                    container_type_part,
+                    TAtomic::TTypeAlias { name: container_name, .. } if container_name == name
+                )
+            }) =>
+            {
+                if let Some(unrolled) =
+                    type_expander::unroll_alias_reference(codebase, file_path, input_type_part)
+                {
+                    let Some(_guard) = UnrollingGuard::enter(
+                        UnrollingFor::Containment,
+                        std::slice::from_ref(input_type_part),
+                        &container_type.types,
+                    ) else {
+                        continue;
+                    };
+
+                    if !is_contained_by(
+                        codebase,
+                        file_path,
+                        &unrolled,
+                        container_type,
+                        ignore_null,
+                        ignore_false,
+                        inside_assertion,
+                        union_comparison_result,
+                    ) {
+                        return false;
+                    }
+
+                    continue;
+                }
+            }
             _ => (),
         }
 

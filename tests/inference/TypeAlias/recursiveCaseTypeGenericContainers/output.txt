@@ -1,0 +1,2 @@
+ERROR: InvalidReturnStatement - input.hack:37:10 - The type Box<literal-string> does not match the declared return type (function(): type-alias(Expr))|Add|Box<type-alias(Expr)>|int for build_bad
+ERROR: InvalidReturnStatement - input.hack:97:14 - The type string does not match the declared return type int for wrong_leaf

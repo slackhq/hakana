@@ -6,6 +6,7 @@ use hakana_code_info::data_flow::node::DataFlowNodeKind;
 use hakana_code_info::data_flow::node::VariableSourceKind;
 use hakana_code_info::t_atomic::TNamedObject;
 use hakana_code_info::t_atomic::TVec;
+use hakana_code_info::ttype::type_expander;
 use hakana_code_info::var_name::VarName;
 use hakana_str::StrId;
 use indexmap::IndexMap;
@@ -180,7 +181,13 @@ pub(crate) fn analyze<'ast>(
     }
 
     let assign_value_type = if let Some(assign_value_type) = assign_value_type {
-        assign_value_type.clone()
+        // what a `foreach` or a `list()` took out of a recursive type
+        type_expander::unroll_alias_references(
+            statements_analyzer.codebase,
+            statements_analyzer.get_file_path(),
+            assign_value_type,
+        )
+        .unwrap_or_else(|| assign_value_type.clone())
     } else if let Some(assign_value) = assign_value {
         if let Some(var_type) = analysis_data.get_expr_type(&assign_value.1) {
             // todo set from_property flags on union

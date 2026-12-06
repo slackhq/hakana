@@ -5,7 +5,7 @@ use crate::{
     code_location::FilePath,
     codebase_info::{CodebaseInfo, symbols::SymbolKind},
     data_flow::{
-        graph::DataFlowGraph,
+        graph::{DataFlowGraph, GraphKind},
         node::{DataFlowNode, DataFlowNodeId, DataFlowNodeKind},
         path::{ArrayDataKind, PathKind},
     },
@@ -77,12 +77,45 @@ struct ExpansionTrace {
     /// Files of the newtypes that stayed opaque because the expansion happened
     /// outside them. Inside one of these files the result would differ.
     opaque_newtype_files: Vec<FilePath>,
+    /// Where the type being expanded sits. Only a recursive alias cares.
+    position: Position,
+    /// The aliases whose definitions are being expanded, outermost first
+    alias_stack: Vec<StrId>,
+    /// The outermost entry of `alias_stack` that a reference was resolved
+    /// against. The expansions of the aliases inside it depended on it.
+    recursion_target: Option<usize>,
+    /// The result depended on `position.top_level`
+    position_dependent: bool,
+}
+
+/// A recursive alias (`case type Tree = vec<Tree> | int`) has no finite
+/// expansion. It is unrolled once where a type starts and stays a reference
+/// to the alias anywhere inside another type: `Tree` becomes
+/// `vec<Tree> | int` and `dict<string, Tree>` stays as it is. Whatever takes
+/// a value out of such a type unrolls the reference it gets (see
+/// [`unroll_alias_references`]).
+#[derive(Clone, Copy, Default)]
+struct Position {
+    /// Nothing but aliases and type constants between the type handed to
+    /// [`expand_union`] and this one
+    top_level: bool,
+    /// The same, counting from the definition of the innermost alias
+    alias_top_level: bool,
 }
 
 impl ExpansionTrace {
     fn add_opaque_newtype_file(&mut self, file_path: FilePath) {
         if !self.opaque_newtype_files.contains(&file_path) {
             self.opaque_newtype_files.push(file_path);
+        }
+    }
+
+    fn note_recursion_target(&mut self, stack_position: usize) {
+        if self
+            .recursion_target
+            .is_none_or(|target| stack_position < target)
+        {
+            self.recursion_target = Some(stack_position);
         }
     }
 }
@@ -105,7 +138,13 @@ pub fn expand_union(
         options,
         data_flow_graph,
         cost,
-        &mut ExpansionTrace::default(),
+        &mut ExpansionTrace {
+            position: Position {
+                top_level: true,
+                alias_top_level: true,
+            },
+            ..Default::default()
+        },
     );
 }
 
@@ -207,6 +246,42 @@ fn expand_atomic(
     new_return_type_parts: &mut Vec<TAtomic>,
     extra_data_flow_nodes: &mut Vec<DataFlowNode>,
     trace: &mut ExpansionTrace,
+) {
+    // Whatever this type contains is inside it. The few types that stand for
+    // another one (an alias, a type constant) put the position back.
+    let position = std::mem::take(&mut trace.position);
+
+    expand_atomic_at(
+        return_type_part,
+        codebase,
+        interner,
+        file_path,
+        options,
+        data_flow_graph,
+        cost,
+        skip_key,
+        new_return_type_parts,
+        extra_data_flow_nodes,
+        trace,
+        position,
+    );
+
+    trace.position = position;
+}
+
+fn expand_atomic_at(
+    return_type_part: &mut TAtomic,
+    codebase: &CodebaseInfo,
+    interner: &Option<&Interner>,
+    file_path: &FilePath,
+    options: &TypeExpansionOptions,
+    data_flow_graph: &mut DataFlowGraph,
+    cost: &mut u32,
+    skip_key: &mut bool,
+    new_return_type_parts: &mut Vec<TAtomic>,
+    extra_data_flow_nodes: &mut Vec<DataFlowNode>,
+    trace: &mut ExpansionTrace,
+    position: Position,
 ) {
     *cost += 1;
 
@@ -644,7 +719,45 @@ fn expand_atomic(
             }
         }
 
-        if can_expand_type {
+        let stack_position = if can_expand_type {
+            trace
+                .alias_stack
+                .iter()
+                .position(|expanding| expanding == type_name)
+        } else {
+            None
+        };
+
+        let is_reference = if !can_expand_type {
+            false
+        } else if type_definition.is_recursive {
+            if position.alias_top_level {
+                trace.position_dependent = true;
+            }
+
+            if !position.top_level {
+                true
+            } else if let Some(stack_position) = stack_position {
+                // `case type A = ?A`: the alias itself is one of its own
+                // members, and adds nothing to the others.
+                trace.note_recursion_target(stack_position);
+                *skip_key = true;
+                new_return_type_parts.push(TAtomic::TNothing);
+                return;
+            } else {
+                false
+            }
+        } else if let Some(stack_position) = stack_position {
+            // A cycle that `populate_codebase` did not see
+            trace.note_recursion_target(stack_position);
+            true
+        } else {
+            false
+        };
+
+        if is_reference {
+            // unrolled where a value of this type is used
+        } else if can_expand_type {
             *skip_key = true;
 
             // What a non-generic alias expands to depends on little besides
@@ -675,7 +788,17 @@ fn expand_atomic(
 
             let cost_before = *cost;
             let outer_trace = &mut *trace;
-            let mut alias_trace = ExpansionTrace::default();
+            let mut alias_stack = std::mem::take(&mut outer_trace.alias_stack);
+            let stack_depth = alias_stack.len();
+            alias_stack.push(*type_name);
+            let mut alias_trace = ExpansionTrace {
+                position: Position {
+                    top_level: position.top_level,
+                    alias_top_level: true,
+                },
+                alias_stack,
+                ..Default::default()
+            };
             let trace = &mut alias_trace;
 
             let mut actual_type = if let Some(type_params) = type_params {
@@ -777,8 +900,29 @@ fn expand_atomic(
                 })
                 .collect::<Vec<_>>();
 
+            alias_trace.alias_stack.pop();
+            outer_trace.alias_stack = std::mem::take(&mut alias_trace.alias_stack);
+
+            // An expansion that stopped at an alias further out, or that
+            // depended on where this alias was written, is not the expansion
+            // another use of the alias would get.
+            let depends_on_outer_alias = alias_trace
+                .recursion_target
+                .is_some_and(|target| target < stack_depth);
+
+            if depends_on_outer_alias {
+                outer_trace.note_recursion_target(alias_trace.recursion_target.unwrap());
+            }
+
+            if alias_trace.position_dependent && position.alias_top_level {
+                outer_trace.position_dependent = true;
+            }
+
+            // (a recursive alias is only ever expanded where a type starts)
             if let Some(cache_slot) = cache_slot
                 && !alias_trace.uncacheable
+                && !depends_on_outer_alias
+                && (!alias_trace.position_dependent || type_definition.is_recursive)
             {
                 type_definition.expansions.set(
                     cache_slot,
@@ -1055,6 +1199,9 @@ fn expand_atomic(
 
         if let Some(mut resolved_type) = type_constant_result {
             if !is_this {
+                // the constant's type takes this type's place
+                trace.position = position;
+
                 expand_union_traced(
                     codebase,
                     interner,
@@ -1251,6 +1398,156 @@ fn atomic_needs_expansion(
         // TClassTypeConstant, TClosureAlias, TGenericClassname/Typename/ClassPtr
         // and any future variants: assume expansion is needed.
         _ => true,
+    }
+}
+
+/// Whether this is a reference to a type alias that stands for the alias's
+/// definition: what expansion leaves of a recursive alias inside another type.
+#[inline]
+pub fn is_alias_reference(atomic: &TAtomic) -> bool {
+    matches!(
+        atomic,
+        TAtomic::TTypeAlias {
+            newtype: false,
+            as_type: None,
+            ..
+        }
+    )
+}
+
+/// What a reference to a recursive alias stands for, one level down: for
+/// `case type Tree = vec<Tree> | int`, `Tree` gives `vec<Tree> | int`.
+///
+/// Nothing if the type is not such a reference.
+pub fn unroll_alias_reference(
+    codebase: &CodebaseInfo,
+    file_path: &FilePath,
+    atomic: &TAtomic,
+) -> Option<TUnion> {
+    let TAtomic::TTypeAlias {
+        name,
+        newtype: false,
+        as_type: None,
+        ..
+    } = atomic
+    else {
+        return None;
+    };
+
+    let type_definition = codebase.type_definitions.get(name)?;
+
+    if !can_expand_type_in_file(file_path, type_definition) {
+        return None;
+    }
+
+    let mut unrolled = wrap_atomic(atomic.clone());
+
+    expand_union(
+        codebase,
+        &None,
+        file_path,
+        &mut unrolled,
+        &TypeExpansionOptions::default(),
+        &mut DataFlowGraph::new(GraphKind::FunctionBody),
+        &mut 0,
+    );
+
+    // still there: whoever asked would only ask again
+    let is_same_alias = |unrolled_atomic: &TAtomic| matches!(unrolled_atomic, TAtomic::TTypeAlias { name: unrolled_name, .. } if unrolled_name == name);
+
+    if unrolled.types.iter().any(is_same_alias) {
+        return None;
+    }
+
+    Some(unrolled)
+}
+
+/// Unrolls the references to recursive aliases among a union's own types.
+/// The type of an expression or a variable never keeps one: everything that
+/// looks at a type expects to see what it is made of.
+pub fn unroll_alias_references(
+    codebase: &CodebaseInfo,
+    file_path: &FilePath,
+    union: &TUnion,
+) -> Option<TUnion> {
+    if !union.types.iter().any(is_alias_reference) {
+        return None;
+    }
+
+    let mut types = Vec::with_capacity(union.types.len());
+    let mut unrolled_any = false;
+
+    for atomic in &union.types {
+        if let Some(unrolled) = unroll_alias_reference(codebase, file_path, atomic) {
+            unrolled_any = true;
+            types.extend(unrolled.types);
+        } else {
+            types.push(atomic.clone());
+        }
+    }
+
+    if !unrolled_any {
+        return None;
+    }
+
+    let mut unrolled = union.clone();
+    unrolled.types = if types.len() > 1 {
+        type_combiner::combine(types, codebase, false)
+    } else {
+        types
+    };
+
+    Some(unrolled)
+}
+
+/// What two types are being unrolled for (see [`UnrollingGuard`])
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum UnrollingFor {
+    Containment,
+    Overlap,
+    Intersection,
+}
+
+thread_local! {
+    static UNROLLING: std::cell::RefCell<Vec<(UnrollingFor, Vec<TAtomic>, Vec<TAtomic>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Relating two recursive types means unrolling them, and unrolling them
+/// leads back to the question that was asked: is `A` contained by `B`, when
+/// `A = vec<A> | int` and `B = vec<B> | int`? This remembers the questions
+/// being answered. Meeting one again means nothing has contradicted it, and
+/// the caller answers it the way that goes on being true (contained, can
+/// overlap) rather than unrolling for ever. It is how HHVM decides subtyping
+/// between recursive case types too.
+pub struct UnrollingGuard(());
+
+impl UnrollingGuard {
+    /// Types whose arguments grow as they unroll never repeat a question
+    const MAX_DEPTH: usize = 32;
+
+    /// Nothing if this question is already being answered
+    pub fn enter(purpose: UnrollingFor, left: &[TAtomic], right: &[TAtomic]) -> Option<Self> {
+        UNROLLING.with_borrow_mut(|unrolling| {
+            if unrolling.len() >= Self::MAX_DEPTH
+                || unrolling.iter().any(|(unrolling_for, l, r)| {
+                    *unrolling_for == purpose && l == left && r == right
+                })
+            {
+                None
+            } else {
+                unrolling.push((purpose, left.to_vec(), right.to_vec()));
+                Some(Self(()))
+            }
+        })
+    }
+}
+
+impl Drop for UnrollingGuard {
+    fn drop(&mut self) {
+        UNROLLING.with_borrow_mut(|unrolling| {
+            unrolling.pop();
+        });
     }
 }
 

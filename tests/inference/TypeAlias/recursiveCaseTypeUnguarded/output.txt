@@ -1,0 +1,10 @@
+ERROR: InvalidRecursiveType - input.hack:3:11 - This recursive case type is not supported. A should not be at the top-level.
+ERROR: InvalidRecursiveType - input.hack:4:11 - This recursive case type is not supported. B should not be at the top-level.
+ERROR: InvalidRecursiveType - input.hack:6:11 - This recursive case type is not supported. C should not be at the top-level.
+ERROR: InvalidRecursiveType - input.hack:9:11 - This recursive case type is not supported. E should not be at the top-level.
+ERROR: InvalidRecursiveType - input.hack:10:11 - This recursive case type is not supported. F should not be at the top-level.
+ERROR: InvalidRecursiveType - input.hack:11:11 - This recursive case type is not supported. G should not be at the top-level.
+ERROR: InvalidRecursiveType - input.hack:13:11 - This recursive case type is not supported. H should not be at the top-level.
+ERROR: InvalidRecursiveType - input.hack:14:11 - This recursive case type is not supported. I should not be at the top-level.
+ERROR: InvalidRecursiveType - input.hack:16:11 - This recursive case type is not supported. M should not be at the top-level.
+ERROR: InvalidRecursiveType - input.hack:18:11 - This recursive case type is not supported. ViaConstant should not be at the top-level.
