@@ -546,12 +546,33 @@ fn expand_atomic_at(
         // where constraints belong to the caller
         trace.uncacheable = true;
 
+        let mut constrained = false;
         if let Some(where_constraints) = options.where_constraints {
             for (_, constraint_type) in where_constraints.iter().filter(|(k, _)| k == param_name) {
                 **as_type = intersect_union_types_simple(as_type, constraint_type, codebase)
                     .unwrap_or(get_nothing());
+                constrained = true;
             }
         }
+        // A constraint can mention the param it constrains
+        // (`where T as Model<T>`), so it's applied once, not to its own result
+        let unconstrained_options;
+        let options = if constrained {
+            unconstrained_options = TypeExpansionOptions {
+                self_class: options.self_class,
+                static_class_type: match options.static_class_type {
+                    StaticClassType::None => StaticClassType::None,
+                    StaticClassType::Name(name) => StaticClassType::Name(name),
+                    StaticClassType::Object(obj) => StaticClassType::Object(obj),
+                },
+                parent_class: options.parent_class,
+                where_constraints: None,
+                ..*options
+            };
+            &unconstrained_options
+        } else {
+            options
+        };
         expand_union_traced(
             codebase,
             interner,
