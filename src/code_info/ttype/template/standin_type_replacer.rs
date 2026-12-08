@@ -6,7 +6,7 @@ use crate::{
     codebase_info::CodebaseInfo,
     data_flow::graph::{DataFlowGraph, GraphKind},
     t_atomic::{TAtomic, TVec},
-    t_union::TUnion,
+    t_union::{TUnion, TypeNode},
 };
 use crate::{
     t_atomic::TDict,
@@ -898,6 +898,44 @@ fn is_calling_class_param(
             .is_some_and(|(_, mapped_type)| !is_param_itself(mapped_type)))
 }
 
+/// A bound can mention the param it bounds (`T as Model<T>`). The type given
+/// for T is then checked against the bound with that type in T's place:
+/// a `TRelated as Model<TRelated>` is a `Model<TRelated>`. Standing the bound
+/// in for the T inside it would never end.
+fn replace_param_in_own_bound(
+    bound: &mut TUnion,
+    param_name: &StrId,
+    defining_entity: &GenericParent,
+    input_type: &TUnion,
+    codebase: &CodebaseInfo,
+) {
+    let is_param = |node: &TypeNode<'_>| {
+        matches!(
+            node,
+            TypeNode::Atomic(TAtomic::TGenericParam(TGenericParam {
+                param_name: bound_param_name,
+                defining_entity: bound_defining_entity,
+                ..
+            })) if bound_param_name == param_name && bound_defining_entity == defining_entity
+        )
+    };
+
+    if input_type.is_mixed() || input_type.is_nothing() || !bound.any_child_node(is_param) {
+        return;
+    }
+
+    let mut input_bounds = FxHashMap::default();
+    input_bounds.insert(*defining_entity, input_type.clone());
+    let mut lower_bounds = IndexMap::new();
+    lower_bounds.insert(*param_name, input_bounds);
+
+    *bound = inferred_type_replacer::replace(
+        bound,
+        &TemplateResult::new(IndexMap::new(), lower_bounds),
+        codebase,
+    );
+}
+
 fn handle_template_param_standin(
     atomic_type: &TAtomic,
     normalized_key: &String,
@@ -967,6 +1005,16 @@ fn handle_template_param_standin(
             &mut DataFlowGraph::new(GraphKind::FunctionBody),
             &mut 0,
         );
+
+        if let Some(input_type) = input_type {
+            replace_param_in_own_bound(
+                &mut replacement_type,
+                param_name,
+                defining_entity,
+                input_type,
+                codebase,
+            );
+        }
 
         if opts.iteration_depth < 15 && replacement_type.has_template_types() {
             replacement_type = self::replace(
@@ -1054,6 +1102,16 @@ fn handle_template_param_standin(
         &mut DataFlowGraph::new(GraphKind::FunctionBody),
         &mut 0,
     );
+
+    if let Some(input_type) = input_type {
+        replace_param_in_own_bound(
+            &mut as_type,
+            param_name,
+            defining_entity,
+            input_type,
+            codebase,
+        );
+    }
 
     let as_type = self::replace(
         &as_type,
