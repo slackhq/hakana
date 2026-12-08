@@ -344,7 +344,10 @@ pub(crate) fn check_arguments_match(
 
     for (argument_offset, arg) in args.iter().enumerate() {
         let arg_expr = arg.to_expr_ref();
-        if !can_use_expected_type(arg_expr) {
+        // lambda arguments get their param types in handle_closure_arg
+        if !can_use_expected_type(arg_expr)
+            || matches!(arg_expr.2, aast::Expr_::Lfun(_) | aast::Expr_::Efun(_))
+        {
             continue;
         }
         if let Some(param_offset) = get_param_offset_for_arg(
@@ -1222,6 +1225,11 @@ pub(crate) fn can_use_expected_type(expr: &aast::Expr) -> bool {
     match &expr.2 {
         aast::Expr_::Call(_) | aast::Expr_::Await(_) => true,
         aast::Expr_::ValCollection(boxed) => matches!(boxed.0.1, hakana_parser::aast::VcKind::Vec),
+        aast::Expr_::KeyValCollection(boxed) => {
+            matches!(boxed.0.1, hakana_parser::aast::KvcKind::Dict)
+        }
+        // an expected function type gives a lambda's untyped params their types
+        aast::Expr_::Lfun(_) | aast::Expr_::Efun(_) => true,
         _ => false,
     }
 }

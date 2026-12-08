@@ -13,6 +13,7 @@ use hakana_code_info::function_context::FunctionLikeIdentifier;
 use hakana_code_info::functionlike_parameter::FnParameter;
 use hakana_code_info::symbol_references::SymbolReferences;
 use hakana_code_info::t_atomic::{TAtomic, TClosure};
+use hakana_code_info::t_union::TypeNode;
 use hakana_code_info::ttype::type_expander;
 use hakana_code_info::ttype::type_expander::TypeExpansionOptions;
 use hakana_code_info::ttype::wrap_atomic;
@@ -25,6 +26,44 @@ pub(crate) fn analyze(
     fun: &aast::Fun_,
     expr: &aast::Expr,
 ) -> Result<(), AnalysisError> {
+    // Params without a type take theirs from the function type the lambda
+    // is expected to have (e.g. the declared return type it's returned as)
+    if !analysis_data.closures.contains_key(expr.pos())
+        && let Some(expected_type) = analysis_data
+            .expected_arg_types
+            .get(&(
+                expr.pos().start_offset() as u32,
+                expr.pos().end_offset() as u32,
+            ))
+            .cloned()
+        && let [TAtomic::TClosure(expected_closure)] = expected_type.types.as_slice()
+        && let Some(mut closure_storage) = crate::functionlike_analyzer::get_closure_storage(
+            statements_analyzer.file_analyzer,
+            fun.span.start_offset(),
+        )
+    {
+        let mut changed = false;
+        for (param, expected_param) in closure_storage
+            .params
+            .iter_mut()
+            .zip(&expected_closure.params)
+        {
+            if param.signature_type.is_none()
+                && !expected_param.is_variadic
+                && let Some(expected_param_type) = &expected_param.signature_type
+                && !expected_param_type.any_child_node(|node| {
+                    matches!(node, TypeNode::Atomic(TAtomic::TTypeVariable { .. }))
+                })
+            {
+                param.signature_type = Some((**expected_param_type).clone());
+                changed = true;
+            }
+        }
+        if changed {
+            analysis_data.closures.insert(*expr.pos(), closure_storage);
+        }
+    }
+
     let mut function_analyzer = FunctionLikeAnalyzer::new(statements_analyzer.file_analyzer);
     let mut analysis_result =
         AnalysisResult::new(analysis_data.data_flow_graph.kind, SymbolReferences::new());

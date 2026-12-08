@@ -386,6 +386,35 @@ pub(crate) fn analyze_keyvals(
     let codebase = statements_analyzer.codebase;
     let mut array_creation_info = ArrayCreationInfo::new();
 
+    // When the dict is expected to have a certain value type, each value is
+    // expected to have that type
+    if let KvcKind::Dict = kvc_kind
+        && let Some(expected_type) = analysis_data
+            .expected_arg_types
+            .get(&(pos.start_offset() as u32, pos.end_offset() as u32))
+        && expected_type.is_single()
+        && let TAtomic::TDict(TDict {
+            params: Some((_, value_param)),
+            known_items: None,
+            ..
+        }) = expected_type.get_single()
+        && !value_param.is_mixed()
+    {
+        let expected_value_type = Rc::new((**value_param).clone());
+
+        for hakana_parser::aast::Field(_, value) in
+            items.iter().filter(|item| can_use_expected_type(&item.1))
+        {
+            analysis_data.expected_arg_types.insert(
+                (
+                    value.pos().start_offset() as u32,
+                    value.pos().end_offset() as u32,
+                ),
+                expected_value_type.clone(),
+            );
+        }
+    }
+
     // Iterate through all of the items in this collection
     for item in items {
         // println!("item! {:?} ", item);
