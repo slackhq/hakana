@@ -1160,7 +1160,40 @@ impl<'a> FunctionLikeAnalyzer<'a> {
                                 })
                                 .collect::<Vec<_>>()
                         };
-                    let lower_bounds = resolve_bounds(&bounds.lower_bounds);
+                    let mut lower_bounds = resolve_bounds(&bounds.lower_bounds);
+                    // A type param mentioned in its own bound (the second T
+                    // in `T as Model<T>`) is recorded without that bound.
+                    // It's the declared T that has to meet the upper bounds.
+                    for lower_bound in &mut lower_bounds {
+                        for atomic in &mut lower_bound.bound_type.types {
+                            if let TAtomic::TGenericParam(param) = atomic
+                                && param.as_type.is_mixed()
+                                && let Some((_, declared_bound)) = functionlike_storage
+                                    .template_types
+                                    .iter()
+                                    .chain(
+                                        context
+                                            .function_context
+                                            .calling_class
+                                            .and_then(|calling_class| {
+                                                statements_analyzer
+                                                    .codebase
+                                                    .classlike_infos
+                                                    .get(&calling_class)
+                                            })
+                                            .map(|classlike_storage| {
+                                                classlike_storage.template_types.as_slice()
+                                            })
+                                            .unwrap_or_default(),
+                                    )
+                                    .filter(|(name, _)| name == &param.param_name)
+                                    .flat_map(|(_, entities)| entities)
+                                    .find(|(entity, _)| entity == &param.defining_entity)
+                            {
+                                param.as_type = Box::new((**declared_bound).clone());
+                            }
+                        }
+                    }
                     let upper_bounds = resolve_bounds(&bounds.upper_bounds);
                     reconcile_lower_bounds_with_upper_bounds(
                         &lower_bounds,

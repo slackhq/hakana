@@ -585,6 +585,25 @@ pub fn is_contained_by(
                     ..
                 })
             ) {
+                // A type param is what its bound is: `T as Model<TA, T>` is
+                // a Model<TA, T>, whose type arguments are then compared
+                if let TAtomic::TGenericParam(TGenericParam {
+                    as_type: input_extends,
+                    ..
+                }) = input_type_part
+                {
+                    return input_extends.types.iter().any(|input_extends_type_part| {
+                        is_contained_by(
+                            codebase,
+                            file_path,
+                            input_extends_type_part,
+                            container_type_part,
+                            inside_assertion,
+                            atomic_comparison_result,
+                        )
+                    });
+                }
+
                 return generic_type_comparator::is_contained_by(
                     codebase,
                     file_path,
