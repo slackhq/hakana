@@ -1085,17 +1085,18 @@ fn get_trait_users(
     all_classlike_descendants: &FxHashMap<StrId, FxHashSet<StrId>>,
 ) -> FxHashSet<StrId> {
     let mut base_set = FxHashSet::default();
+    let mut traits = vec![*classlike_name];
 
-    if let Some(SymbolKind::Trait) = symbols.all.get(classlike_name)
-        && let Some(trait_users) = all_classlike_descendants.get(classlike_name)
-    {
-        base_set.extend(trait_users);
-        for classlike_descendant in trait_users {
-            base_set.extend(get_trait_users(
-                classlike_descendant,
-                symbols,
-                all_classlike_descendants,
-            ));
+    // traits that use each other are an error, which must not hang this
+    while let Some(trait_name) = traits.pop() {
+        if let Some(SymbolKind::Trait) = symbols.all.get(&trait_name)
+            && let Some(trait_users) = all_classlike_descendants.get(&trait_name)
+        {
+            for trait_user in trait_users {
+                if base_set.insert(*trait_user) {
+                    traits.push(*trait_user);
+                }
+            }
         }
     }
 

@@ -538,11 +538,17 @@ impl CodebaseInfo {
 
     pub fn get_all_descendants(&self, classlike_name: &StrId) -> FxHashSet<StrId> {
         let mut base_set = FxHashSet::default();
+        let mut classlikes = vec![*classlike_name];
 
-        if let Some(classlike_descendants) = self.all_classlike_descendants.get(classlike_name) {
-            base_set.extend(classlike_descendants);
-            for classlike_descendant in classlike_descendants {
-                base_set.extend(self.get_all_descendants(classlike_descendant));
+        // A trait is among the descendants of the class it requires, and the
+        // class among those of the trait it uses, so this can come full circle
+        while let Some(classlike) = classlikes.pop() {
+            if let Some(classlike_descendants) = self.all_classlike_descendants.get(&classlike) {
+                for classlike_descendant in classlike_descendants {
+                    if base_set.insert(*classlike_descendant) {
+                        classlikes.push(*classlike_descendant);
+                    }
+                }
             }
         }
 
