@@ -511,6 +511,25 @@ pub fn is_contained_by(
         }
     }
 
+    // class<T> into class<Bar>, where T as Bar
+    if let TAtomic::TClassPtr {
+        as_type: container_name,
+    } = container_type_part
+        && let TAtomic::TGenericClassPtr {
+            as_type: input_as_type,
+            ..
+        } = input_type_part
+    {
+        return atomic_type_comparator::is_contained_by(
+            codebase,
+            file_path,
+            input_as_type,
+            container_name,
+            inside_assertion,
+            atomic_comparison_result,
+        );
+    }
+
     if let TAtomic::TTypename {
         as_type: container_name,
         ..

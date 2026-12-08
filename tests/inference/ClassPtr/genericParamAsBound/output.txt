@@ -1,0 +1,2 @@
+ERROR: InvalidArgument - input.hack:26:17 - Argument 1 of takes_other expects class<Other>, different type class<TB:fn-widen_wrongly> provided
+ERROR: LessSpecificReturnStatement - input.hack:51:16 - The type ?TEnum:fn-forwardWrongly is more general than the declared return type ?int for Parser::forwardWrongly
