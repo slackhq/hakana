@@ -7,7 +7,10 @@ use crate::ttype::{
     type_expander::{self, TypeExpansionOptions, UnrollingFor, UnrollingGuard},
     wrap_atomic,
 };
-use crate::{class_constant_info::ConstantInfo, codebase_info::CodebaseInfo, t_atomic::TAtomic};
+use crate::{
+    GenericParent, class_constant_info::ConstantInfo, codebase_info::CodebaseInfo,
+    t_atomic::TAtomic, t_union::TUnion,
+};
 use hakana_str::StrId;
 
 use super::{
@@ -18,6 +21,67 @@ use super::{
     union_type_comparator, vec_type_comparator,
 };
 
+thread_local! {
+    /// The `where T super X` constraints of the function being analysed on
+    /// this thread (see `WhereSuperConstraints`)
+    static WHERE_SUPER_CONSTRAINTS: std::cell::RefCell<Vec<(StrId, GenericParent, TUnion)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Makes a function's `where T super X` constraints known to every
+/// comparison made while its body is analysed: there an X is a T, wherever
+/// the T being compared with came from (a property, the signature of
+/// another method of the class). They hold until this is dropped.
+pub struct WhereSuperConstraints(usize);
+
+impl WhereSuperConstraints {
+    pub fn new(constraints: &[(StrId, GenericParent, TUnion)]) -> Self {
+        WHERE_SUPER_CONSTRAINTS.with_borrow_mut(|current| {
+            let previous_len = current.len();
+            current.extend(constraints.iter().cloned());
+            Self(previous_len)
+        })
+    }
+}
+
+impl Drop for WhereSuperConstraints {
+    fn drop(&mut self) {
+        WHERE_SUPER_CONSTRAINTS.with_borrow_mut(|current| current.truncate(self.0));
+    }
+}
+
+fn is_contained_by_where_super_constraint(
+    codebase: &CodebaseInfo,
+    file_path: &FilePath,
+    input_type_part: &TAtomic,
+    container: &TGenericParam,
+    inside_assertion: bool,
+) -> bool {
+    let lower_bounds = WHERE_SUPER_CONSTRAINTS.with_borrow(|constraints| {
+        constraints
+            .iter()
+            .filter(|(param_name, defining_entity, _)| {
+                *param_name == container.param_name && *defining_entity == container.defining_entity
+            })
+            .map(|(_, _, lower_bound)| lower_bound.clone())
+            .collect::<Vec<_>>()
+    });
+
+    lower_bounds.iter().any(|lower_bound| {
+        lower_bound.types.iter().any(|lower_bound_part| {
+            !matches!(lower_bound_part, TAtomic::TGenericParam(_))
+                && is_contained_by(
+                    codebase,
+                    file_path,
+                    input_type_part,
+                    lower_bound_part,
+                    inside_assertion,
+                    &mut TypeComparisonResult::new(),
+                )
+        })
+    })
+}
+
 pub fn is_contained_by(
     codebase: &CodebaseInfo,
     file_path: &FilePath,
@@ -27,6 +91,20 @@ pub fn is_contained_by(
     atomic_comparison_result: &mut TypeComparisonResult,
 ) -> bool {
     if input_type_part == container_type_part {
+        return true;
+    }
+
+    if let TAtomic::TGenericParam(container) = container_type_part
+        && !matches!(input_type_part, TAtomic::TGenericParam(_))
+        && WHERE_SUPER_CONSTRAINTS.with_borrow(|constraints| !constraints.is_empty())
+        && is_contained_by_where_super_constraint(
+            codebase,
+            file_path,
+            input_type_part,
+            container,
+            inside_assertion,
+        )
+    {
         return true;
     }
 

@@ -28,6 +28,7 @@ use hakana_code_info::issue::{Issue, IssueKind};
 use hakana_code_info::method_identifier::MethodIdentifier;
 use hakana_code_info::t_atomic::{TAtomic, TGenericParam, TNamedObject, TVec};
 use hakana_code_info::t_union::TUnion;
+use hakana_code_info::ttype::comparison::atomic_type_comparator::WhereSuperConstraints;
 use hakana_code_info::ttype::comparison::type_comparison_result::TypeComparisonResult;
 use hakana_code_info::ttype::type_expander::{self, StaticClassType, TypeExpansionOptions};
 use hakana_code_info::ttype::{
@@ -463,6 +464,14 @@ impl<'a> FunctionLikeAnalyzer<'a> {
         analysis_result: &mut AnalysisResult,
         parent_analysis_data: Option<&mut FunctionAnalysisData>,
     ) -> Result<(Option<TUnion>, u8), AnalysisError> {
+        let _where_super_constraints = if functionlike_storage.where_super_constraints.is_empty() {
+            None
+        } else {
+            Some(WhereSuperConstraints::new(
+                &functionlike_storage.where_super_constraints,
+            ))
+        };
+
         context.inside_async = functionlike_storage.is_async;
 
         statements_analyzer.in_migratable_function =

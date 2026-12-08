@@ -293,13 +293,26 @@ pub(crate) fn get_functionlike(
         )
         .unwrap();
 
-        if let TAtomic::TGenericParam(TGenericParam { param_name, .. }) = where_first
-            && let aast::ConstraintKind::ConstraintEq | aast::ConstraintKind::ConstraintAs =
-                where_hint.1
+        if let TAtomic::TGenericParam(TGenericParam {
+            param_name,
+            defining_entity,
+            ..
+        }) = where_first
         {
-            functionlike_info
-                .where_constraints
-                .push((param_name, where_second));
+            match where_hint.1 {
+                aast::ConstraintKind::ConstraintEq | aast::ConstraintKind::ConstraintAs => {
+                    functionlike_info
+                        .where_constraints
+                        .push((param_name, where_second));
+                }
+                aast::ConstraintKind::ConstraintSuper => {
+                    functionlike_info.where_super_constraints.push((
+                        param_name,
+                        defining_entity,
+                        where_second,
+                    ));
+                }
+            }
         }
     }
 

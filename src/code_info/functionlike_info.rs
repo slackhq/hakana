@@ -196,6 +196,10 @@ pub struct FunctionLikeInfo {
 
     pub where_constraints: Vec<(StrId, TUnion)>,
 
+    /// `where T super X`: what the type parameter is known to accept
+    /// inside this function, e.g. an int key where `Tk super int`
+    pub where_super_constraints: Vec<(StrId, GenericParent, TUnion)>,
+
     /*
     Stores a reference to the Asynchronous version of this function.
     If a function body is just a one-line
@@ -288,6 +292,7 @@ impl FunctionLikeInfo {
             ignore_taints_if_true: false,
             type_resolution_context: None,
             where_constraints: vec![],
+            where_super_constraints: vec![],
             async_version: None,
             is_production_code: true,
             is_test_only_code: false,
