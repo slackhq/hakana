@@ -22,13 +22,13 @@ use super::{
 };
 
 thread_local! {
-    /// The `where T super X` constraints of the function being analysed on
-    /// this thread (see `WhereSuperConstraints`)
+    /// The `super` constraints (`where T super X`, `<T super X>`) of the
+    /// function being analysed on this thread (see `WhereSuperConstraints`)
     static WHERE_SUPER_CONSTRAINTS: std::cell::RefCell<Vec<(StrId, GenericParent, TUnion)>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Makes a function's `where T super X` constraints known to every
+/// Makes a function's `super` constraints on type params known to every
 /// comparison made while its body is analysed: there an X is a T, wherever
 /// the T being compared with came from (a property, the signature of
 /// another method of the class). They hold until this is dropped.
@@ -69,15 +69,19 @@ fn is_contained_by_where_super_constraint(
 
     lower_bounds.iter().any(|lower_bound| {
         lower_bound.types.iter().any(|lower_bound_part| {
-            !matches!(lower_bound_part, TAtomic::TGenericParam(_))
-                && is_contained_by(
-                    codebase,
-                    file_path,
-                    input_type_part,
-                    lower_bound_part,
-                    inside_assertion,
-                    &mut TypeComparisonResult::new(),
-                )
+            !matches!(
+                lower_bound_part,
+                TAtomic::TGenericParam(lower_bound_param)
+                    if lower_bound_param.param_name == container.param_name
+                        && lower_bound_param.defining_entity == container.defining_entity
+            ) && is_contained_by(
+                codebase,
+                file_path,
+                input_type_part,
+                lower_bound_part,
+                inside_assertion,
+                &mut TypeComparisonResult::new(),
+            )
         })
     })
 }
@@ -95,7 +99,6 @@ pub fn is_contained_by(
     }
 
     if let TAtomic::TGenericParam(container) = container_type_part
-        && !matches!(input_type_part, TAtomic::TGenericParam(_))
         && WHERE_SUPER_CONSTRAINTS.with_borrow(|constraints| !constraints.is_empty())
         && is_contained_by_where_super_constraint(
             codebase,

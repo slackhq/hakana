@@ -247,6 +247,13 @@ pub(crate) fn get_functionlike(
                     )
                     .unwrap();
 
+                    // inside the function, the bound is a value of the type param
+                    functionlike_info.where_super_constraints.push((
+                        *param_name,
+                        GenericParent::FunctionLike(name.unwrap()),
+                        super_type.clone(),
+                    ));
+
                     super_type.types.push(TAtomic::TGenericParam(TGenericParam {
                         param_name: *param_name,
                         as_type: Box::new(if let Some(template_as_type) = &template_as_type {

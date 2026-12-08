@@ -196,8 +196,8 @@ pub struct FunctionLikeInfo {
 
     pub where_constraints: Vec<(StrId, TUnion)>,
 
-    /// `where T super X`: what the type parameter is known to accept
-    /// inside this function, e.g. an int key where `Tk super int`
+    /// `where T super X` and `<T super X>`: what the type parameter is known
+    /// to accept inside this function, e.g. an int key where `Tk super int`
     pub where_super_constraints: Vec<(StrId, GenericParent, TUnion)>,
 
     /*

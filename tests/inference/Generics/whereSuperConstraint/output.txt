@@ -1,2 +1,3 @@
 ERROR: InvalidPropertyAssignmentValue - input.hack:36:9 - Property $items with declared type dict<Tk:Collection, Tv:Collection>, cannot be assigned type shape('a' => Tv:Collection, ...dict<Tk:Collection, Tv:Collection>)
 ERROR: InvalidPropertyAssignmentValue - input.hack:41:9 - Property $items with declared type dict<Tk:Collection, Tv:Collection>, cannot be assigned type dict<Tk:Collection|int, Tv:Collection>
+ERROR: PossiblyInvalidArgument - input.hack:66:23 - Argument 1 of Slot::assign expects TValue:fn-inverseUnconstrained, possibly different type TParent:Relation provided

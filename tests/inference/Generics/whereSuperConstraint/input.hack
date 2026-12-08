@@ -42,3 +42,27 @@ final class Collection<Tk as arraykey, Tv> {
         return $this;
     }
 }
+
+final class Slot<TValue> {
+    public function __construct(private TValue $value) {}
+
+    public function assign(TValue $value): void {
+        $this->value = $value;
+    }
+}
+
+final class Relation<TParent> {
+    public function __construct(private TParent $parent) {}
+
+    public function inverse<TValue super TParent>(Slot<TValue> $slot): void {
+        $slot->assign($this->parent);
+        $assign = () ==> {
+            $slot->assign($this->parent);
+        };
+        $assign();
+    }
+
+    public function inverseUnconstrained<TValue>(Slot<TValue> $slot): void {
+        $slot->assign($this->parent);
+    }
+}
