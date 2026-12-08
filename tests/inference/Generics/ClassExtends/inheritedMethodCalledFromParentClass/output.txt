@@ -1,0 +1,2 @@
+ERROR: InvalidArgument - input.hack:35:22 - Argument 1 of JoinClause::where expects Column<TJoined:fn-joinWhereDirect, any>, different type Column<TFields:Builder, T:fn-joinWhereDirect> provided
+ERROR: InvalidArgument - input.hack:54:18 - Argument 1 of JoinClause::where expects Column<TJoined:fn-join_where_outside_wrongly, any>, different type Column<TFields:fn-join_where_outside_wrongly, T:fn-join_where_outside_wrongly> provided

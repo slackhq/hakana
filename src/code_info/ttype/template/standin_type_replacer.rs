@@ -843,6 +843,53 @@ fn replace_atomic(
     atomic_type.clone()
 }
 
+/// Whether a type parameter of the class the call is made in stands for
+/// itself. That is the case when the method is called on `$this`, but not on
+/// another object whose type gives the parameter a value: inside
+/// `Builder<TFields>`, a `JoinClause<TFields, TJoined>` that extends
+/// `Builder<TJoined>` has TJoined for Builder's TFields.
+fn is_calling_class_param(
+    opts: &StandinOpts,
+    template_result: &TemplateResult,
+    param_name: &StrId,
+    defining_entity: &GenericParent,
+) -> bool {
+    let Some(calling_class) = opts.calling_class else {
+        return false;
+    };
+
+    if defining_entity != &GenericParent::ClassLike(calling_class) {
+        return false;
+    }
+
+    let is_param_itself = |given_type: &TUnion| {
+        given_type.types.iter().all(|given_atomic| {
+            matches!(
+                given_atomic,
+                TAtomic::TGenericParam(TGenericParam {
+                    param_name: given_param_name,
+                    defining_entity: given_defining_entity,
+                    ..
+                }) if given_param_name == param_name && given_defining_entity == defining_entity
+            )
+        })
+    };
+
+    // Only the pass that maps the object's class type params onto the
+    // method's signature may replace the parameter: elsewhere it can be the
+    // caller's own, in the type of an argument.
+    !(template_result.readonly
+        && template_result
+            .template_types
+            .get(param_name)
+            .and_then(|mapped_types| {
+                mapped_types
+                    .iter()
+                    .find(|(entity, _)| entity == defining_entity)
+            })
+            .is_some_and(|(_, mapped_type)| !is_param_itself(mapped_type)))
+}
+
 fn handle_template_param_standin(
     atomic_type: &TAtomic,
     normalized_key: &String,
@@ -869,9 +916,7 @@ fn handle_template_param_standin(
         panic!()
     };
 
-    if let Some(calling_class) = opts.calling_class
-        && defining_entity == &GenericParent::ClassLike(calling_class)
-    {
+    if is_calling_class_param(&opts, template_result, param_name, defining_entity) {
         return vec![atomic_type.clone()];
     }
 
@@ -948,7 +993,15 @@ fn handle_template_param_standin(
                         replacement_defining_entity
                             != &GenericParent::FunctionLike(calling_function)
                     }
-                    Some(FunctionLikeIdentifier::Method(_, _)) => true,
+                    // When the object's class type params are mapped onto
+                    // the method's signature, a type param of the calling
+                    // method stands for itself: JoinClause<TFields, TJoined>
+                    // takes a Column<TJoined, _>, not a Column<mixed, _>
+                    Some(FunctionLikeIdentifier::Method(_, calling_method)) => {
+                        !template_result.readonly
+                            || replacement_defining_entity
+                                != &GenericParent::FunctionLike(calling_method)
+                    }
                     Some(_) => {
                         panic!()
                     }
@@ -1147,9 +1200,7 @@ fn handle_template_param_class_standin(
     {
         let is_class_ptr = matches!(atomic_type, TAtomic::TGenericClassPtr { .. });
         let mut atomic_type_as = *as_type.clone();
-        if let Some(calling_class) = opts.calling_class
-            && defining_entity == &GenericParent::ClassLike(calling_class)
-        {
+        if is_calling_class_param(&opts, template_result, param_name, defining_entity) {
             return vec![atomic_type.clone()];
         }
 
@@ -1396,9 +1447,7 @@ fn handle_template_param_type_standin(
     } = atomic_type
     {
         let mut atomic_type_as = *as_type.clone();
-        if let Some(calling_class) = opts.calling_class
-            && defining_entity == &GenericParent::ClassLike(calling_class)
-        {
+        if is_calling_class_param(&opts, template_result, param_name, defining_entity) {
             return vec![atomic_type.clone()];
         }
 
