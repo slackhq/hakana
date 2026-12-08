@@ -1,0 +1,4 @@
+ERROR: TooFewArguments - input.hack:6:5 - Too few arguments for closure - expecting 1 but got 0
+ERROR: TooManyArguments - input.hack:7:5 - Too many arguments for closure - expecting 2 but got 3
+ERROR: PossiblyInvalidArgument - input.hack:23:9 - Argument 1 of run expects (function(string, string=): void), possibly different type (function(string, string): void) provided
+ERROR: PossiblyInvalidArgument - input.hack:27:9 - Argument 1 of run expects (function(string, string=): void), possibly different type (function(string, string): void) provided

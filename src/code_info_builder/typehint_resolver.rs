@@ -388,7 +388,7 @@ fn get_function_type_from_hints(
                 )
                 .map(Box::new),
                 is_variadic: false,
-                is_optional: false,
+                is_optional: param_info.is_some_and(|param_info| param_info.optional.is_some()),
             }
         })
         .collect::<Vec<_>>();

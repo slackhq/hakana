@@ -35,6 +35,14 @@ pub(crate) fn is_contained_by(
             }
 
             if let Some(container_param) = container_param {
+                // a caller may leave out an optional parameter
+                if container_param.is_optional
+                    && !input_param.is_optional
+                    && !input_param.is_variadic
+                {
+                    return false;
+                }
+
                 if let Some(container_param_type) = &container_param.signature_type {
                     let mut param_comparison_result = TypeComparisonResult::new();
 
