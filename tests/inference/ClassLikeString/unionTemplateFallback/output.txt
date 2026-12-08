@@ -3,7 +3,7 @@ ERROR: NullableReturnStatement - input.hack:10:9 - The declared return type int 
 ERROR: LessSpecificArgument - input.hack:10:24 - Argument 1 of nullable_class expects class<any>|classname<any>|null, parent type string provided
 ERROR: InvalidReturnStatement - input.hack:14:9 - The type ?class<object> does not match the declared return type int for nullable_mixed
 ERROR: NullableReturnStatement - input.hack:14:9 - The declared return type int for nullable_mixed is not nullable, but the function returns ?class<object>
-ERROR: MixedArgument - input.hack:14:24 - Argument 1 of nullable_class expects class<any>|classname<any>, mixed provided
+ERROR: MixedArgument - input.hack:14:24 - Argument 1 of nullable_class expects class<any>|classname<any>|null, mixed provided
 ERROR: InvalidReturnStatement - input.hack:38:9 - The type ?class<object> does not match the declared return type int for uncovered_string
 ERROR: NullableReturnStatement - input.hack:38:9 - The declared return type int for uncovered_string is not nullable, but the function returns ?class<object>
 ERROR: LessSpecificArgument - input.hack:38:22 - Argument 1 of class_or_int expects class<any>|classname<any>|int, parent type string provided

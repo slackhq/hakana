@@ -65,6 +65,7 @@ pub fn replace(
     let mut original_atomic_types = union_type.types.clone();
 
     let mut input_type = input_type.cloned();
+    let mut removed_null = false;
     let has_nullable_template = original_atomic_types.len() > 1
         && original_atomic_types
             .iter()
@@ -74,6 +75,7 @@ pub fn replace(
         && has_nullable_template
         && input_type.is_mixed()
     {
+        removed_null = true;
         original_atomic_types.retain(|t| !matches!(t, TAtomic::TNull));
 
         input_type.types = vec![match input_type.types[0] {
@@ -136,6 +138,12 @@ pub fn replace(
 
     if atomic_types.is_empty() {
         return union_type.clone();
+    }
+
+    // null was only set aside so that it wouldn't be inferred as part of
+    // the template: `?T` is still nullable whatever T stands for
+    if removed_null {
+        atomic_types.push(TAtomic::TNull);
     }
 
     let mut new_union_type = TUnion::new(if atomic_types.len() > 1 {
