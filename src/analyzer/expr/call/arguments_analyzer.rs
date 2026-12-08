@@ -1368,7 +1368,7 @@ fn adjust_param_type(
     param_type: &mut TUnion,
     codebase: &CodebaseInfo,
     file_path: &FilePath,
-    mut arg_value_type: TUnion,
+    arg_value_type: TUnion,
     argument_offset: usize,
     arg_pos: &Pos,
     context: &mut BlockContext,
@@ -1390,10 +1390,9 @@ fn adjust_param_type(
             codebase,
             statements_analyzer.interner,
             file_path,
-            &mut arg_value_type,
+            &arg_value_type,
             argument_offset,
             context,
-            template_result,
         );
     }
     if !template_result.template_types.is_empty() {
@@ -1714,14 +1713,11 @@ fn map_class_generic_params(
     codebase: &CodebaseInfo,
     interner: &Interner,
     file_path: &FilePath,
-    arg_value_type: &mut TUnion,
+    arg_value_type: &TUnion,
     argument_offset: usize,
     context: &mut BlockContext,
-    template_result: &mut TemplateResult,
 ) {
-    let arg_has_template_types = arg_value_type.has_template_types();
-
-    // here we're replacing the param types and arg types with the bound
+    // here we're replacing the param types with the bound
     // class template params.
     //
     // For example, if we're operating on a class Foo with params TKey and TValue,
@@ -1753,24 +1749,6 @@ fn map_class_generic_params(
             ..Default::default()
         },
     );
-
-    if arg_has_template_types {
-        *arg_value_type = template::standin_type_replacer::replace(
-            &*arg_value_type,
-            template_result,
-            codebase,
-            interner,
-            file_path,
-            &Some(arg_value_type),
-            Some(argument_offset),
-            None,
-            StandinOpts {
-                calling_class: context.function_context.calling_class,
-                calling_function: context.function_context.calling_functionlike_id,
-                ..Default::default()
-            },
-        );
-    }
 }
 
 pub(crate) fn evaluate_arbitrary_param(
