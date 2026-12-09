@@ -986,6 +986,9 @@ fn add_dataflow(
         && expr.2.get(1).is_some_and(|arg| {
             has_json_hex_tag(arg.to_expr_ref(), statements_analyzer, analysis_data)
         });
+    let unpacked_type = expr
+        .3
+        .and_then(|arg| analysis_data.get_rc_expr_type(arg.pos()).cloned());
     let data_flow_graph = &mut analysis_data.data_flow_graph;
 
     if let GraphKind::WholeProgram(_) = &data_flow_graph.kind
@@ -1088,18 +1091,38 @@ fn add_dataflow(
         }
 
         if let Some(expanded_arg) = expr.3 {
-            add_special_param_dataflow(
-                statements_analyzer,
-                functionlike_id,
-                true,
-                expr.2.len(),
-                statements_analyzer.get_hpos(expanded_arg.pos()),
-                pos,
-                &added_removed_taints,
-                data_flow_graph,
-                &function_call_node,
-                path_kind.clone(),
-            );
+            if data_flow_graph.kind == GraphKind::FunctionBody
+                && let Some(unpacked_type) = &unpacked_type
+                && !functionlike_storage
+                    .params
+                    .last()
+                    .is_some_and(|param| param.is_variadic)
+            {
+                // Argument checking only creates an input node for a spread
+                // when the signature has a variadic parameter.
+                for parent_node in &unpacked_type.parent_nodes {
+                    data_flow_graph.add_path(
+                        &parent_node.id,
+                        &function_call_node.id,
+                        PathKind::Aggregate,
+                        vec![],
+                        vec![],
+                    );
+                }
+            } else {
+                add_special_param_dataflow(
+                    statements_analyzer,
+                    functionlike_id,
+                    true,
+                    expr.2.len(),
+                    statements_analyzer.get_hpos(expanded_arg.pos()),
+                    pos,
+                    &added_removed_taints,
+                    data_flow_graph,
+                    &function_call_node,
+                    path_kind.clone(),
+                );
+            }
         }
     }
 
@@ -1524,7 +1547,6 @@ fn get_special_argument_nodes(
             | StrId::CRC32
             | StrId::FILTER_VAR
             | StrId::LIB_LOCALE_CREATE
-            | StrId::IS_A
             | StrId::IS_BOOL
             | StrId::IS_CALLABLE
             | StrId::IS_CALLABLE_WITH_NAME
@@ -1602,6 +1624,7 @@ fn get_special_argument_nodes(
             | StrId::LIB_LEGACY_FIXME_LT
             | StrId::LIB_LEGACY_FIXME_NEQ
             | StrId::LIB_STR_LENGTH_L
+            | StrId::IS_A
             | StrId::IS_SUBCLASS_OF
             | StrId::STRIPOS
             | StrId::STRLEN

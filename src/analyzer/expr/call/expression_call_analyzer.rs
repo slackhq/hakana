@@ -2,7 +2,6 @@ use std::rc::Rc;
 
 use crate::expr::call::arguments_analyzer;
 
-use crate::expr::call_analyzer::apply_effects;
 use crate::expression_analyzer;
 use crate::function_analysis_data::FunctionAnalysisData;
 use crate::scope::BlockContext;
@@ -15,7 +14,7 @@ use hakana_code_info::functionlike_parameter::FunctionLikeParameter;
 use hakana_code_info::t_atomic::TAtomic;
 use hakana_code_info::ttype::get_mixed_any;
 use hakana_code_info::ttype::template::TemplateResult;
-use hakana_code_info::{EFFECT_CAN_THROW, VarId};
+use hakana_code_info::{EFFECT_CAN_THROW, EFFECT_IMPURE, EFFECT_PURE, EFFECT_WRITE_PROPS, VarId};
 use hakana_parser::aast::CallExpr;
 use hakana_parser::aast::Pos;
 use hakana_str::StrId;
@@ -45,6 +44,7 @@ pub(crate) fn analyze(
         .unwrap_or(Rc::new(get_mixed_any()));
 
     let mut stmt_type = None;
+    let mut call_effects = None;
 
     let codebase = statements_analyzer.codebase;
 
@@ -73,6 +73,8 @@ pub(crate) fn analyze(
                 *effects |= EFFECT_CAN_THROW;
             }
 
+            call_effects =
+                Some(call_effects.unwrap_or(EFFECT_PURE) | effects.unwrap_or(EFFECT_IMPURE));
             lambda_storage.effects = FnEffect::from_u8(&effects);
 
             lambda_storage.params = closure
@@ -114,14 +116,6 @@ pub(crate) fn analyze(
                 None,
             )?;
 
-            apply_effects(
-                functionlike_id,
-                &lambda_storage,
-                analysis_data,
-                pos,
-                expr.args,
-            );
-
             stmt_type = Some(hakana_code_info::ttype::combine_optional_union_types(
                 stmt_type.as_ref(),
                 match &closure.return_type {
@@ -130,6 +124,20 @@ pub(crate) fn analyze(
                 },
                 codebase,
             ));
+        }
+    }
+
+    if let Some(call_effects) = call_effects {
+        analysis_data.expr_effects.insert(
+            (pos.start_offset() as u32, pos.end_offset() as u32),
+            call_effects,
+        );
+        for arg in expr.args {
+            analysis_data.combine_effects(arg.to_expr_ref().pos(), pos, pos);
+        }
+
+        if call_effects & EFFECT_WRITE_PROPS != 0 {
+            context.remove_mutable_object_vars();
         }
     }
 
