@@ -288,6 +288,11 @@ pub(crate) fn check_arguments_match(
             )
         })
         .collect::<Vec<_>>();
+    let has_bound_method_params = template_result.lower_bounds.values().any(|bounds| {
+        bounds
+            .keys()
+            .any(|entity| matches!(entity, GenericParent::FunctionLike(_)))
+    });
     let inference = CallTemplateInference::new(template_result, analysis_data, statements_analyzer);
     let instantiated_param_types = vec![OnceCell::<Rc<TUnion>>::new(); functionlike_params.len()];
     let instantiate_param = |offset: usize| {
@@ -938,7 +943,12 @@ pub(crate) fn check_arguments_match(
         }
         // Callback annotations may have added equality constraints after the
         // first argument pass. Check against their current solution.
+        // A bare label supplies no enum to the argument matcher. Honor method
+        // parameters already bound by the receiver or explicit type arguments.
+        let contextual_label =
+            has_bound_method_params && matches!(arg_expr.2, aast::Expr_::EnumClassLabel((None, _)));
         let resolved_param_type = if callback_annotations_constrained
+            || contextual_label
             || *templates_contain_variables.get_or_insert_with(|| {
                 template_result.lower_bounds.values().any(|entities| {
                     entities.values().any(|bounds| {
@@ -965,7 +975,9 @@ pub(crate) fn check_arguments_match(
         };
         let inferred_param_type = resolved_param_type
             .as_ref()
-            .filter(|ty| callback_annotations_constrained || type_variable::contains(ty))
+            .filter(|ty| {
+                contextual_label || callback_annotations_constrained || type_variable::contains(ty)
+            })
             .unwrap_or_else(|| param_types.get(argument_offset).unwrap());
 
         // A splat parameter is typed as a generic tuple, so zip up all arguments starting from the index of the splat parameter

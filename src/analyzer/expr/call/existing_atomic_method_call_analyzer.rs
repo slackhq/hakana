@@ -283,13 +283,21 @@ pub(crate) fn analyze(
                 && let Some(template_type) =
                     template_map.get(&GenericParent::ClassLike(declaring_method_id.0))
             {
+                // Constructor inference can leave the receiver's class argument
+                // as a type variable. Match the constraint against its current
+                // solution to infer the method parameters from its interfaces.
+                let receiver_argument = hakana_code_info::ttype::type_variable::resolve(
+                    template_type,
+                    &analysis_data.type_variable_bounds,
+                    codebase,
+                );
                 standin_type_replacer::replace(
                     where_type,
                     &mut template_result,
                     statements_analyzer.codebase,
                     statements_analyzer.interner,
                     statements_analyzer.get_file_path(),
-                    &Some(template_type),
+                    &Some(&receiver_argument),
                     None,
                     None,
                     StandinOpts {

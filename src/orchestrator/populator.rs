@@ -47,6 +47,22 @@ pub fn populate_codebase(
         populate_classlike_storage(k, codebase, symbol_references, &safe_symbols);
     }
 
+    // A required class may itself use the requiring trait. Resolve that
+    // edge after composition so the trait sees members from every sibling.
+    for name in &new_classlike_names {
+        if let Some(host) = codebase.classlike_infos[name].required_class {
+            let mut storage = codebase.classlike_infos.swap_remove(name).unwrap();
+            populate_data_from_parent_classlike(
+                &mut storage,
+                codebase,
+                &host,
+                symbol_references,
+                &safe_symbols,
+            );
+            codebase.classlike_infos.insert(*name, storage);
+        }
+    }
+
     for (name, v) in codebase.functionlike_infos.iter_mut() {
         populate_functionlike_storage(
             v,
@@ -510,13 +526,11 @@ fn populate_classlike_storage(
 
     storage.is_populated = true;
 
-    // For traits, direct_parent_class comes from `require class`/`require extends`,
-    // not from actual inheritance. Populate it as the final step to avoid circular
-    // dependencies (trait requires class, class uses trait).
-    // Likewise, traits on a class may declare a `require extends` / `require class`
-    // relationship with the class being populated so they also should be populated last.
+    // Exact class requirements are populated after all hosts compose their traits.
     if matches!(storage.kind, SymbolKind::Trait) {
-        if let Some(parent_classname) = &storage.direct_parent_class.clone() {
+        if let Some(parent_classname) = storage.direct_parent_class
+            && Some(parent_classname) != storage.required_class
+        {
             codebase
                 .classlike_infos
                 .insert(*classlike_name, storage.clone());
@@ -524,7 +538,7 @@ fn populate_classlike_storage(
             populate_data_from_parent_classlike(
                 &mut storage,
                 codebase,
-                parent_classname,
+                &parent_classname,
                 symbol_references,
                 safe_symbols,
             );
