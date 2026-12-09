@@ -65,6 +65,9 @@ pub struct ClassLikeInfo {
      */
     pub required_classlikes: Vec<StrId>,
 
+    /// The exact host named by a trait's `require class` clause.
+    pub required_class: Option<StrId>,
+
     /**
      * A trait can require extending classes and interfaces
      */
@@ -267,6 +270,7 @@ impl ClassLikeInfo {
             declaring_property_ids: FxHashMap::default(),
             direct_parent_class: None,
             required_classlikes: vec![],
+            required_class: None,
             inheritable_method_ids: FxHashMap::default(),
             enum_underlying_type: None,
             enum_as_type: None,

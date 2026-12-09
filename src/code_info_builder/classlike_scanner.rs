@@ -863,6 +863,9 @@ fn handle_reqs(
 
             match &req.1 {
                 aast::RequireKind::RequireExtends | aast::RequireKind::RequireClass => {
+                    if matches!(req.1, aast::RequireKind::RequireClass) {
+                        storage.required_class = Some(require_name);
+                    }
                     storage.direct_parent_class = Some(require_name);
                     storage.all_parent_classes.push(require_name);
                     storage.required_classlikes.push(require_name);

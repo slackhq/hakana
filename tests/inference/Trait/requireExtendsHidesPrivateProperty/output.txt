@@ -1,0 +1,2 @@
+ERROR: NonExistentProperty - input.hack:9:16 - Cannot access undefined property T::$x
+ERROR: MixedAnyReturnStatement - input.hack:9:16 - Could not infer a proper return type — saw any

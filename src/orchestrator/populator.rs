@@ -967,6 +967,10 @@ fn inherit_methods_from_parent(
 fn inherit_properties_from_parent(storage: &mut ClassLikeInfo, parent_storage: &ClassLikeInfo) {
     let classlike_name = &storage.name;
 
+    // A trait with an exact host can access that host's private properties.
+    let include_private = matches!(parent_storage.kind, SymbolKind::Trait)
+        || storage.required_class == Some(parent_storage.name);
+
     // register where they appear (can never be in a trait)
     for (property_name, appearing_classlike) in &parent_storage.appearing_property_ids {
         if classlike_name == appearing_classlike {
@@ -977,7 +981,7 @@ fn inherit_properties_from_parent(storage: &mut ClassLikeInfo, parent_storage: &
             continue;
         }
 
-        if !matches!(parent_storage.kind, SymbolKind::Trait)
+        if !include_private
             && let Some(parent_property_storage) = parent_storage.properties.get(property_name)
             && matches!(
                 parent_property_storage.visibility,
@@ -1008,7 +1012,7 @@ fn inherit_properties_from_parent(storage: &mut ClassLikeInfo, parent_storage: &
             continue;
         }
 
-        if !matches!(parent_storage.kind, SymbolKind::Trait)
+        if !include_private
             && let Some(parent_property_storage) = parent_storage.properties.get(property_name)
             && matches!(
                 parent_property_storage.visibility,
