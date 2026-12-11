@@ -941,8 +941,37 @@ pub(crate) fn check_arguments_match(
         // The enum for a bare label can also be inferred from another
         // argument, including a callback analyzed after the label.
         let contextual_label = matches!(arg_expr.2, aast::Expr_::EnumClassLabel((None, _)));
-        let resolved_param_type = if callback_annotations_constrained
-            || contextual_label
+        // A sibling constructor argument may have supplied a class type
+        // parameter after the argument matcher used its declared bound.
+        let constructor_context = matches!(
+            functionlike_id,
+            FunctionLikeIdentifier::Method(_, StrId::CONSTRUCT)
+        ) && expanded_param_types[param_offset]
+            .get_template_types()
+            .iter()
+            .any(|ty| {
+                let TAtomic::TGenericParam(TGenericParam {
+                    param_name,
+                    defining_entity: entity @ GenericParent::ClassLike(_),
+                    ..
+                }) = ty
+                else {
+                    return false;
+                };
+                template_result
+                    .lower_bounds
+                    .get(param_name)
+                    .and_then(|entities| entities.get(entity))
+                    .is_some_and(|bounds| {
+                        bounds.iter().any(|b| {
+                            b.arg_offset
+                                .is_some_and(|offset| offset != *argument_offset)
+                        })
+                    })
+            });
+        let check_inferred_signature =
+            callback_annotations_constrained || contextual_label || constructor_context;
+        let resolved_param_type = if check_inferred_signature
             || *templates_contain_variables.get_or_insert_with(|| {
                 template_result.lower_bounds.values().any(|entities| {
                     entities.values().any(|bounds| {
@@ -969,9 +998,7 @@ pub(crate) fn check_arguments_match(
         };
         let inferred_param_type = resolved_param_type
             .as_ref()
-            .filter(|ty| {
-                contextual_label || callback_annotations_constrained || type_variable::contains(ty)
-            })
+            .filter(|ty| check_inferred_signature || type_variable::contains(ty))
             .unwrap_or_else(|| param_types.get(argument_offset).unwrap());
 
         // A splat parameter is typed as a generic tuple, so zip up all arguments starting from the index of the splat parameter

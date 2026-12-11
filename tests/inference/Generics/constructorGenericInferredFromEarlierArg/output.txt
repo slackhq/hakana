@@ -1,0 +1,2 @@
+ERROR: InterfaceSingleImplementor - input.hack:1:11 - Interface Bound has only one implementing class U
+ERROR: InterfaceSingleImplementor - input.hack:3:11 - Interface Prov has only one implementing class P
