@@ -583,6 +583,30 @@ fn expand_atomic_at(
             cost,
             trace,
         );
+    } else if let TAtomic::TGenericClassPtr {
+        param_name,
+        as_type,
+        ..
+    }
+    | TAtomic::TGenericClassname {
+        param_name,
+        as_type,
+        ..
+    } = return_type_part
+        && let Some(constraints) = options.where_constraints
+    {
+        trace.uncacheable = true;
+        for (_, constraint) in constraints.iter().filter(|(name, _)| name == param_name) {
+            let bound = intersect_union_types_simple(
+                &wrap_atomic((**as_type).clone()),
+                constraint,
+                codebase,
+            )
+            .unwrap_or(get_nothing());
+            if bound.is_single() {
+                **as_type = bound.get_single_owned();
+            }
+        }
     } else if let TAtomic::TClassname { as_type, .. }
     | TAtomic::TTypename { as_type, .. }
     | TAtomic::TClassPtr { as_type } = return_type_part

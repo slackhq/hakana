@@ -1,0 +1,2 @@
+ERROR: InterfaceSingleImplementor - input.hack:1:11 - Interface HasRel has only one implementing class Base
+ERROR: InterfaceSingleImplementor - input.hack:5:11 - Interface AnyModel has only one implementing class Base

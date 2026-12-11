@@ -22,6 +22,22 @@ use super::{
     existing_atomic_method_call_analyzer,
 };
 
+/// The object bound used for member lookup. Keep the original receiver for
+/// late static binding when specializing the method's return type.
+pub(super) fn lookup_type(receiver: &TAtomic) -> &TAtomic {
+    match receiver {
+        TAtomic::TClassname { as_type, .. }
+        | TAtomic::TGenericClassname { as_type, .. }
+        | TAtomic::TClassPtr { as_type }
+        | TAtomic::TGenericClassPtr { as_type, .. } => lookup_type(as_type),
+        TAtomic::TGenericParam(TGenericParam { as_type, .. })
+        | TAtomic::TClassTypeConstant { as_type, .. } => {
+            as_type.types.first().map_or(receiver, lookup_type)
+        }
+        _ => receiver,
+    }
+}
+
 /**
  * This is a bunch of complex logic to handle the potential for missing methods and intersection types.
  *
@@ -49,7 +65,7 @@ pub(crate) fn analyze(
     let classlike_names: Vec<StrId> = if let Some(name) = classlike_name {
         vec![name]
     } else {
-        match &lhs_type_part {
+        match lookup_type(lhs_type_part) {
             TAtomic::TNamedObject(TNamedObject { name, .. }) => vec![*name],
             TAtomic::TObjectIntersection { types } => types
                 .iter()
@@ -61,32 +77,8 @@ pub(crate) fn analyze(
                     }
                 })
                 .collect(),
-            // During the migration from classname<T> strings to class<T> pointers,
-            // support invoking `new` with an LHS expression of either type.
-            // This is governed by the typechecker flag `class_pointer_ban_classname_static_meth`.
-            TAtomic::TClassname { as_type, .. }
-            | TAtomic::TGenericClassname { as_type, .. }
-            | TAtomic::TClassPtr { as_type }
-            | TAtomic::TGenericClassPtr { as_type, .. } => {
-                let as_type = *as_type.clone();
-                if let TAtomic::TNamedObject(TNamedObject { name, .. }) = as_type {
-                    vec![name]
-                } else {
-                    return Ok(());
-                }
-            }
             TAtomic::TLiteralClassname { name } | TAtomic::TLiteralClassPtr { name } => {
                 vec![*name]
-            }
-            TAtomic::TGenericParam(TGenericParam { as_type, .. })
-            | TAtomic::TClassTypeConstant { as_type, .. } => {
-                if let TAtomic::TNamedObject(TNamedObject { name, .. }) =
-                    &as_type.types.first().unwrap()
-                {
-                    vec![*name]
-                } else {
-                    return Ok(());
-                }
             }
             _ => {
                 if lhs_type_part.is_mixed() {

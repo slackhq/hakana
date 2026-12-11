@@ -228,11 +228,19 @@ pub(crate) fn analyze(
     {
         None
     } else {
+        let receiver = super::atomic_static_call_analyzer::lookup_type(lhs_type_part);
+        let receiver = match receiver {
+            TAtomic::TObjectIntersection { types } => types
+                .iter()
+                .find(|ty| matches!(ty, TAtomic::TNamedObject(obj) if obj.name == classlike_name))
+                .unwrap_or(receiver),
+            _ => receiver,
+        };
         class_template_param_collector::collect(
             codebase,
             declaring_classlike_storage,
             classlike_storage,
-            Some(lhs_type_part),
+            Some(receiver),
         )
     };
 
