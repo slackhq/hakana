@@ -567,6 +567,14 @@ fn get_analysis_ready(
 ) -> (Arc<Mutex<AnalysisResult>>, Arc<SuccessfulScanData>) {
     let mut analysis_result = AnalysisResult::new(config.graph_kind, symbol_references);
 
+    // Kept issues count as if they were emitted again: `find_unused_definitions` skips
+    // its checks when the counts have a NonExistentClass or NonExistentFunction issue.
+    for issue in existing_issues.values().flatten() {
+        *analysis_result
+            .issue_counts
+            .entry(issue.kind.clone())
+            .or_insert(0) += 1;
+    }
     analysis_result.emitted_issues = existing_issues;
     analysis_result.definition_locations = definition_locations;
 

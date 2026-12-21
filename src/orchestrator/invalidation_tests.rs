@@ -33,6 +33,49 @@ impl Project {
         previous: Option<(AnalysisResult, SuccessfulScanData)>,
         check_call_usage: bool,
     ) -> (AnalysisResult, SuccessfulScanData) {
+        self.analyze_edits_with_config(edits, previous, |config| {
+            if check_call_usage {
+                config.find_unused_definitions = true;
+                config.allowed_issues = Some(FxHashSet::from_iter([
+                    IssueKind::UnusedReturnValue,
+                    IssueKind::UnusedOptionalParameter,
+                ]));
+            }
+        })
+    }
+
+    /// The analysis with every issue kind and the unused-definition checks, and its
+    /// issues as `hakana analyze` prints them.
+    fn analyze_all_issues(
+        &self,
+        edits: &[(&str, &str)],
+        previous: Option<(AnalysisResult, SuccessfulScanData)>,
+    ) -> ((AnalysisResult, SuccessfulScanData), Vec<String>) {
+        let run = self.analyze_edits_with_config(edits, previous, |config| {
+            config.find_unused_definitions = true;
+            config.find_unused_expressions = true;
+        });
+        let root = self.0.to_string_lossy().into_owned();
+        let issues: Vec<String> = run
+            .0
+            .get_all_issues(&run.1.interner, &root, true)
+            .into_iter()
+            .flat_map(|(path, issues)| {
+                issues
+                    .into_iter()
+                    .map(|issue| issue.format(&path))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        (run, issues)
+    }
+
+    fn analyze_edits_with_config(
+        &self,
+        edits: &[(&str, &str)],
+        previous: Option<(AnalysisResult, SuccessfulScanData)>,
+        configure: impl FnOnce(&mut Config),
+    ) -> (AnalysisResult, SuccessfulScanData) {
         let changes = edits
             .iter()
             .map(|(name, source)| {
@@ -44,13 +87,7 @@ impl Project {
         let mut config = Config::new(self.0.to_string_lossy().into_owned(), FxHashSet::default());
         config.ast_diff = true;
         config.collect_goto_definition_locations = true;
-        if check_call_usage {
-            config.find_unused_definitions = true;
-            config.allowed_issues = Some(FxHashSet::from_iter([
-                IssueKind::UnusedReturnValue,
-                IssueKind::UnusedOptionalParameter,
-            ]));
-        }
+        configure(&mut config);
         let (previous_result, previous_scan) = match previous {
             Some((result, scan)) => (Some(result), scan),
             None => (None, SuccessfulScanData::default()),
@@ -440,4 +477,93 @@ fn deleted_file_removes_previous_resolved_names() {
     )
     .unwrap();
     assert!(!after.resolved_names.contains_key(&file));
+}
+
+#[test]
+fn unchanged_test_only_method_keeps_its_class_references() {
+    // `C::t` is the only caller of `callee` and `K::make`, and its signature is the only
+    // reference to `S`. A change to `changed` analyzes `C` and `C::prod` again, but not
+    // `C::t`. Then `C::t` stops calling `callee` and `K::make`.
+    let functions = |signature: &str| {
+        format!(
+            "function changed({signature}): int {{ return 2; }}
+            function callee(): int {{ return 1; }}
+            final class K {{
+                public static function make(): int {{ return 3; }}
+            }}
+            final class S {{}}"
+        )
+    };
+    let class = |body: &str| {
+        format!(
+            r"final class C {{
+                public static function prod(): int {{ return changed(); }}
+                <<Hakana\TestOnly>>
+                public static function t(?S $s = null): int {{ return {body}; }}
+            }}
+
+            <<__EntryPoint>>
+            function main(): void {{ echo C::prod(); }}"
+        )
+    };
+    let fresh = |functions: &str, class: &str| {
+        Project::new()
+            .analyze_all_issues(&[("functions.hack", functions), ("c.hack", class)], None)
+            .1
+    };
+    let (before, after) = (functions(""), functions("?int $p = null"));
+    let (calls, no_calls) = (class("callee() + K::make()"), class("0"));
+
+    let project = Project::new();
+    let (first, _) =
+        project.analyze_all_issues(&[("functions.hack", &before), ("c.hack", &calls)], None);
+    let (second, incremental) =
+        project.analyze_all_issues(&[("functions.hack", &after)], Some(first));
+    let expected = fresh(&after, &calls);
+    let has = |text: &str| expected.iter().any(|issue| issue.contains(text));
+    assert!(has("method K::make is only used in tests"), "{expected:?}");
+    assert!(
+        !has("function callee") && !has("class K ") && !has("class S "),
+        "{expected:?}"
+    );
+    assert_eq!(incremental, expected);
+
+    // The references that were added back go away with the calls.
+    let (_, incremental) = project.analyze_all_issues(&[("c.hack", &no_calls)], Some(second));
+    let expected = fresh(&after, &no_calls);
+    assert!(
+        expected
+            .iter()
+            .any(|issue| issue.contains("Unused function callee")),
+        "{expected:?}"
+    );
+    assert_eq!(incremental, expected);
+}
+
+#[test]
+fn kept_undefined_function_issue_suspends_unused_definition_checks() {
+    let files = [
+        (
+            "used.hack",
+            "<<__EntryPoint>>\nfunction main(): void { echo used(); }\nfunction used(): int { return 1; }",
+        ),
+        ("unused.hack", "function unused_fn(): int { return 2; }"),
+        ("caller.hack", "function caller(): void { missing_fn(); }"),
+        ("other.hack", "function other(): int { return 3; }"),
+    ];
+    let edit = [("other.hack", "function other(): int { return 4; }")];
+
+    let project = Project::new();
+    let (first, _) = project.analyze_all_issues(&files, None);
+    // Only `other.hack` is analyzed again; the NonExistentFunction issue is kept.
+    let (_, incremental) = project.analyze_all_issues(&edit, Some(first));
+
+    let mut edited = files;
+    edited[3] = edit[0];
+    let (_, fresh) = Project::new().analyze_all_issues(&edited, None);
+    assert!(
+        fresh.len() == 1 && fresh[0].contains("NonExistentFunction"),
+        "{fresh:?}"
+    );
+    assert_eq!(incremental, fresh);
 }

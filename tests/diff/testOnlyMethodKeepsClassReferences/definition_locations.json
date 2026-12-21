@@ -1,0 +1,56 @@
+[
+  {
+    "end_offset": 57,
+    "file": "input.hack",
+    "name": "C",
+    "start_offset": 50
+  },
+  {
+    "end_offset": 57,
+    "file": "input.hack",
+    "name": "C::prod",
+    "start_offset": 53
+  },
+  {
+    "end_offset": 143,
+    "file": "input.hack",
+    "name": "changed",
+    "start_offset": 136
+  },
+  {
+    "end_offset": 349,
+    "file": "attribute.hack",
+    "name": "HH\\FunctionAttribute",
+    "start_offset": 328
+  },
+  {
+    "end_offset": 369,
+    "file": "attribute.hack",
+    "name": "HH\\ClassAttribute",
+    "start_offset": 351
+  },
+  {
+    "end_offset": 367,
+    "file": "input.hack",
+    "name": "callee",
+    "start_offset": 361
+  },
+  {
+    "end_offset": 390,
+    "file": "attribute.hack",
+    "name": "HH\\MethodAttribute",
+    "start_offset": 371
+  },
+  {
+    "end_offset": 379,
+    "file": "input.hack",
+    "name": "K",
+    "start_offset": 372
+  },
+  {
+    "end_offset": 379,
+    "file": "input.hack",
+    "name": "K::make",
+    "start_offset": 375
+  }
+]

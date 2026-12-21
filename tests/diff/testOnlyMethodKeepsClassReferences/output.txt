@@ -1,0 +1,3 @@
+ERROR: UnusedOptionalParameter - functions.hack:1:23 - Optional parameter $p of changed is never supplied by production callers; its default is always used
+ERROR: OnlyUsedInTests - functions.hack:10:28 - Production-code method K::make is only used in tests — if this is deliberate add the <<Hakana\TestOnly>> or <<Hakana\OnlyUsedInTests>> attribute
+ERROR: UnusedPublicOrProtectedMethod - input.hack:14:28 - Unused public or protected method C::t
