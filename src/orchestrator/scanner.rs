@@ -771,4 +771,112 @@ mod tests {
         config.config_file_hash = 0;
         assert_eq!(original, get_combined_build_checksum("build", &config));
     }
+
+    #[test]
+    fn filtered_run_does_not_change_the_cache_of_full_runs() {
+        let root = std::env::temp_dir().join(format!("hakana-filtered-{}", rand::random::<u64>()));
+        for dir in ["src", "tests", "cache"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        // (1) a production method that only a test in the filter uses, (2) one that a test
+        // and production code use, (3) a banned call outside the filter, (4) an enum value
+        // that two classes use for an exclusive constant
+        fs::write(
+            root.join("src/prod.hack"),
+            "final class Prod {
+                public static function only_test(): int { return 1; }
+                public static function both(): int { return 2; }
+            }
+
+            <<Hakana\\BannedFunction('Do not call banned')>>
+            function banned(): void {}",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/main.hack"),
+            "<<__EntryPoint>>\nfunction main(): void { echo Prod::both(); banned(); }",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/tasks.hack"),
+            "enum Priority: int { LOW = 1; MEDIUM = 2; }
+            abstract class AbstractTask { abstract const Priority TASK_PRIORITY; }
+            final class EmailTask extends AbstractTask {
+                const Priority TASK_PRIORITY = Priority::MEDIUM;
+            }
+            final class BackupTask extends AbstractTask {
+                const Priority TASK_PRIORITY = Priority::MEDIUM;
+            }",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/prod_test.hack"),
+            "function test_prod(): int { echo Prod::only_test(); echo Prod::both(); return 'x'; }",
+        )
+        .unwrap();
+        let root_dir = root.to_string_lossy().into_owned();
+        let cache_dir = root.join("cache").to_string_lossy().into_owned();
+
+        // The issues as `hakana analyze --diff` prints them, or with a filter as
+        // `hakana analyze --filter <path>` (without --diff) prints them.
+        let analyze = |filter: Option<&str>, cache_dir: Option<&String>, whole_program: bool| {
+            let mut config = Config::new(root_dir.clone(), FxHashSet::default());
+            config.ast_diff = filter.is_none();
+            config.find_unused_definitions = whole_program;
+            config.find_unused_expressions = true;
+            config.test_files = vec![glob::Pattern::new(&format!("{root_dir}/tests/*")).unwrap()];
+            let (result, scan_data) = crate::scan_and_analyze(
+                vec![],
+                filter.map(str::to_string),
+                None,
+                Arc::new(config),
+                cache_dir,
+                4,
+                false,
+                "",
+                Arc::new(Interner::default()),
+                None,
+                None,
+                None,
+                || {},
+            )
+            .unwrap();
+            result
+                .get_all_issues(&scan_data.interner, &root_dir, true)
+                .into_iter()
+                .flat_map(|(path, issues)| {
+                    issues
+                        .into_iter()
+                        .map(|issue| issue.format(&path))
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let full = analyze(None, None, true);
+        let has = |text: &str| full.iter().any(|issue| issue.contains(text));
+        assert!(has("Prod::only_test is only used in tests"), "{full:?}");
+        assert!(!has("both"), "{full:?}");
+        assert!(has("BannedFunction - src/main.hack"), "{full:?}");
+        assert!(has("ExclusiveEnumValueReused"), "{full:?}");
+        assert!(
+            has("InvalidReturnStatement - tests/prod_test.hack"),
+            "{full:?}"
+        );
+        assert_eq!(analyze(None, Some(&cache_dir), true), full);
+
+        // `hakana analyze --filter` makes no whole-program checks: it reports the issues of
+        // the filtered files only.
+        let filtered = analyze(Some("tests/"), None, false);
+        assert!(
+            filtered.len() == 1 && filtered[0].contains("InvalidReturnStatement - tests/"),
+            "{filtered:?}"
+        );
+
+        // Whatever it checks, a filtered run does not change the cache.
+        analyze(Some("tests/"), Some(&cache_dir), true);
+        assert_eq!(analyze(None, Some(&cache_dir), true), full);
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

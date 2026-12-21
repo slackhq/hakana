@@ -143,6 +143,11 @@ pub fn scan_and_analyze_with_progress<F: FnOnce()>(
     #[cfg(feature = "memory-profile")]
     let memory_profile = memory_profile::MemoryProfile::from_env()?;
 
+    // A run with a filter or ignored paths analyzes part of the codebase. Its references
+    // and issues must not replace those of a full analysis in the cache, and its manifest
+    // must not mark the files it did not analyze as up to date, so it uses no cache.
+    let cache_dir = cache_dir.filter(|_| analyzes_all_files(&filter, &ignored_paths));
+
     let mut all_scanned_dirs = stubs_dirs.clone();
     all_scanned_dirs.push(config.root_dir.clone());
 
@@ -607,6 +612,16 @@ fn get_issues_path(cache_dir: Option<&String>) -> Option<String> {
 
 fn get_references_path(cache_dir: Option<&String>) -> Option<String> {
     cache_dir.map(|cache_dir| format!("{}/references", cache_dir))
+}
+
+/// False for a run with a filter or ignored paths, which analyzes part of the codebase.
+/// Such a run must not use the cache, and it cannot make the checks that need references
+/// from every file (unused definitions, unused parameters and return values).
+pub fn analyzes_all_files(
+    filter: &Option<String>,
+    ignored_paths: &Option<FxHashSet<String>>,
+) -> bool {
+    filter.is_none() && ignored_paths.as_ref().is_none_or(|paths| paths.is_empty())
 }
 
 /// Reads a file into `arena`: from disk, or from the HSL/HHI definitions built
