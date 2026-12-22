@@ -8,6 +8,7 @@ use log::{Level, info, log_enabled};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use rustc_hash::FxHashSet;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -127,7 +128,7 @@ fn find_paths_to_sinks(
             before
         );
     }
-    let mut seen_sources = FxHashSet::default();
+    let mut seen_sources = VisitedSet::new();
     let uri_prefix_functions =
         hakana_code_info::data_flow::uri_prefix::resolve(&graph.uri_prefix_returns);
 
@@ -197,26 +198,38 @@ fn find_paths_to_sinks(
                                 &mut expansion.issues,
                                 &mut expansion.report_states,
                                 &mut |id, destination| {
-                                    if !seen_sources.contains(&id) {
-                                        expansion.destinations.push((id, Arc::new(destination)));
+                                    let shard = VisitedSet::shard_of(&id);
+                                    if !seen_sources.contains(shard, &id) {
+                                        expansion.destinations.push((
+                                            shard,
+                                            id,
+                                            Arc::new(destination),
+                                        ));
                                     }
                                 },
                             );
                             expansion
                         });
+                        let mut keys = Vec::new();
+                        let mut destinations = Vec::new();
                         for expansion in expansions {
                             actual_source_count += expansion.source_count;
                             new_issues.extend(expansion.issues);
                             report_states.extend(expansion.report_states);
-                            for (id, destination) in expansion.destinations {
-                                if seen_sources.insert(id) {
-                                    if let Some(pos) = &destination.pos {
-                                        *file_nodes
-                                            .entry((pos.file_path, pos.start_line))
-                                            .or_insert(0) += 1;
-                                    }
-                                    new_sources.push(destination);
+                            for (shard, id, destination) in expansion.destinations {
+                                keys.push((shard, id));
+                                destinations.push(destination);
+                            }
+                        }
+                        let is_new = executor.insert_visited(&mut seen_sources, keys);
+                        for (destination, is_new) in destinations.into_iter().zip(is_new) {
+                            if is_new {
+                                if let Some(pos) = &destination.pos {
+                                    *file_nodes
+                                        .entry((pos.file_path, pos.start_line))
+                                        .or_insert(0) += 1;
                                 }
+                                new_sources.push(destination);
                             }
                         }
                     }
@@ -325,11 +338,81 @@ impl FrontierExecutor {
         }
         sources.iter().map(expand).collect()
     }
+
+    /// Adds the keys to the visited set in their order, and says for each one whether it
+    /// was new. Each shard takes its own keys on a thread, in their order.
+    fn insert_visited(&self, visited: &mut VisitedSet, keys: Vec<(usize, String)>) -> Vec<bool> {
+        let mut is_new = vec![false; keys.len()];
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(pool) = &self.pool {
+            let mut by_shard = (0..VisitedSet::SHARDS)
+                .map(|_| Vec::new())
+                .collect::<Vec<_>>();
+            for (index, (shard, key)) in keys.into_iter().enumerate() {
+                by_shard[shard].push((index, key));
+            }
+            let accepted: Vec<Vec<usize>> = pool.install(|| {
+                visited
+                    .shards
+                    .par_iter_mut()
+                    .zip(by_shard)
+                    .map(|(set, keys)| {
+                        keys.into_iter()
+                            .filter_map(|(index, key)| set.insert(key).then_some(index))
+                            .collect::<Vec<_>>()
+                    })
+                    .collect()
+            });
+            for index in accepted.into_iter().flatten() {
+                is_new[index] = true;
+            }
+            return is_new;
+        }
+        for (index, (shard, key)) in keys.into_iter().enumerate() {
+            is_new[index] = visited.shards[shard].insert(key);
+        }
+        is_new
+    }
+}
+
+/// The states that the forward traversal has seen, by `get_unique_source_id`. The set is
+/// split by a hash of the key, so that the keys of a batch can go in on several threads.
+/// Whether a key is new depends only on the earlier keys of its own shard, so the result
+/// is the same as with one set, when each shard takes its keys in frontier order.
+struct VisitedSet {
+    shards: Vec<FxHashSet<String>>,
+}
+
+impl VisitedSet {
+    const SHARDS: usize = 64;
+
+    fn new() -> Self {
+        Self {
+            shards: (0..Self::SHARDS).map(|_| FxHashSet::default()).collect(),
+        }
+    }
+
+    fn shard_of(key: &str) -> usize {
+        let mut hasher = rustc_hash::FxHasher::default();
+        key.hash(&mut hasher);
+        // Bits that the sets themselves do not use: they take their bucket from the
+        // lowest bits of the same hash, and their control bytes from the highest.
+        ((hasher.finish() >> 32) as usize) % Self::SHARDS
+    }
+
+    fn contains(&self, shard: usize, key: &str) -> bool {
+        self.shards[shard].contains(key)
+    }
+
+    fn insert(&mut self, key: String) -> bool {
+        let shard = Self::shard_of(&key);
+        self.shards[shard].insert(key)
+    }
 }
 
 #[derive(Default)]
 struct Expansion {
-    destinations: Vec<(String, Arc<TaintedNode>)>,
+    destinations: Vec<(usize, String, Arc<TaintedNode>)>,
     issues: Vec<Issue>,
     report_states: Vec<String>,
     source_count: usize,
