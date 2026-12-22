@@ -1,0 +1,6 @@
+ERROR: InterfaceSingleImplementor - input.hack:1:11 - Interface Out has only one implementing class Inv
+ERROR: InvalidArgument - input.hack:19:32 - Argument 2 of OutputRes::__construct expects shape-from(result_t), different type shape('count' => string(three), 'status' => string(ok)) provided
+ERROR: InvalidArgument - input.hack:24:32 - Argument 2 of OutputRes::__construct expects int, different type string(three) provided
+ERROR: InvalidArgument - input.hack:29:28 - Argument 1 of OutputFirst::__construct expects int, different type string(three) provided
+ERROR: PossiblyInvalidArgument - input.hack:39:31 - Argument 2 of TwoOuts::__construct expects Out<int>, possibly different type Out<num> provided
+ERROR: PossiblyInvalidArgument - input.hack:44:24 - Argument 1 of TwoOuts::__construct expects Out<int>, possibly different type Out<num> provided

@@ -29,7 +29,7 @@ use crate::scope_analyzer::ScopeAnalyzer;
 use crate::statements_analyzer::StatementsAnalyzer;
 use crate::stmt_analyzer::AnalysisError;
 use crate::{expression_analyzer, functionlike_analyzer};
-use hakana_code_info::classlike_info::ClassLikeInfo;
+use hakana_code_info::classlike_info::{ClassLikeInfo, Variance};
 use hakana_code_info::codebase_info::CodebaseInfo;
 use hakana_code_info::data_flow::graph::GraphKind;
 use hakana_code_info::functionlike_identifier::FunctionLikeIdentifier;
@@ -842,6 +842,18 @@ pub(crate) fn check_arguments_match(
     );
 
     let mut templates_contain_variables = None;
+    // Whether the declared type that an argument is for fixes a class type
+    // parameter, and the templates of the constructor check for that case.
+    let is_fixing_arg = |param_name: &StrId, entity: &GenericParent, arg_offset: usize| {
+        args.get(arg_offset)
+            .and_then(|arg| {
+                get_param_offset_for_arg(statements_analyzer, function_params, arg, arg_offset)
+            })
+            .is_some_and(|offset| {
+                fixes_class_param(&expanded_param_types[offset], param_name, entity, codebase)
+            })
+    };
+    let mut fixed_class_params: Option<Option<TemplateResult>> = None;
     for (argument_offset, arg) in &reordered_args {
         let arg_expr = arg.to_expr_ref();
 
@@ -916,6 +928,7 @@ pub(crate) fn check_arguments_match(
                     function_call_pos,
                 )?;
                 templates_contain_variables = None;
+                fixed_class_params = None;
             }
         }
 
@@ -983,9 +996,18 @@ pub(crate) fn check_arguments_match(
             })
             || type_variable::contains(&expanded_param_types[param_offset])
         {
+            // An unpacked argument is checked against a type from before
+            // this point, so such a call keeps the inferred templates.
+            let fixed_templates = if constructor_context && unpacked_arg.is_none() {
+                fixed_class_params
+                    .get_or_insert_with(|| fix_class_params(template_result, is_fixing_arg))
+                    .as_ref()
+            } else {
+                None
+            };
             let substituted = inferred_type_replacer::replace(
                 &expanded_param_types[param_offset],
-                template_result,
+                fixed_templates.unwrap_or(&*template_result),
                 codebase,
             );
             Some(type_variable::resolve(
@@ -1126,6 +1148,108 @@ pub(crate) fn check_arguments_match(
     // }
 
     Ok(param_types)
+}
+
+/// The templates for the constructor check, when they differ from the
+/// inferred ones.
+///
+/// An argument fixes a class type parameter when the declared type that it is
+/// for has the parameter as an invariant type argument: `Out<T>` given an
+/// `Out<num>` makes T num. Every other bound only has to fit that type. The
+/// inferred type comes from the shallowest bounds. Those are from a position
+/// that does not fix the parameter: the parameter itself, or a covariant
+/// position such as `vec<T>`. So `T` given an int would narrow T, and the
+/// check would reject the `Out<num>`. Here such a parameter keeps only the
+/// bounds that fix it. That needs a bound from a position that does not fix
+/// it, and fixing bounds that all have the same type and no type variable.
+/// Every other parameter keeps its inferred type.
+fn fix_class_params(
+    template_result: &TemplateResult,
+    is_fixing_arg: impl Fn(&StrId, &GenericParent, usize) -> bool,
+) -> Option<TemplateResult> {
+    let plain_depth = StandinOpts::default().appearance_depth;
+    let mut fixed: Option<TemplateResult> = None;
+    for (param_name, entities) in &template_result.lower_bounds {
+        for (entity, bounds) in entities {
+            // The bound for a type argument of the declared class is one
+            // level deeper than a bound from a position that does not fix
+            // the parameter.
+            let fixes = |bound: &TemplateBound| {
+                bound.appearance_depth == plain_depth + 1
+                    && bound
+                        .arg_offset
+                        .is_some_and(|offset| is_fixing_arg(param_name, entity, offset))
+            };
+            let mut fixing = bounds.iter().filter(|bound| fixes(bound));
+            // Explicit and inherited type arguments are shallower than
+            // those bounds, and they already win.
+            if matches!(entity, GenericParent::ClassLike(_))
+                && bounds.iter().map(|bound| bound.appearance_depth).min() == Some(plain_depth)
+                && let Some(first) = fixing.next()
+                && !type_variable::contains(&first.bound_type)
+                && fixing.all(|bound| bound.bound_type.types == first.bound_type.types)
+                && let Some(kept) = fixed
+                    .get_or_insert_with(|| template_result.clone())
+                    .lower_bounds
+                    .get_mut(param_name)
+                    .and_then(|entities| entities.get_mut(entity))
+            {
+                kept.retain(fixes);
+            }
+        }
+    }
+    fixed
+}
+
+/// Whether a declared parameter type is a class or interface type, nullable
+/// or not, that has the class type parameter as a type argument, only where
+/// the class declares the type parameter invariant, and nowhere else:
+/// `Out<T>` and `?Out<T>`, but not `Out<?T>`, `Out<vec<T>>` or `vec<Out<T>>`.
+fn fixes_class_param(
+    param_type: &TUnion,
+    param_name: &StrId,
+    entity: &GenericParent,
+    codebase: &CodebaseInfo,
+) -> bool {
+    let is_param = |atomic: &TAtomic| match atomic {
+        TAtomic::TGenericParam(param) => {
+            param.param_name == *param_name && param.defining_entity == *entity
+        }
+        _ => false,
+    };
+    let mut declared = param_type
+        .types
+        .iter()
+        .filter(|atomic| !matches!(atomic, TAtomic::TNull));
+    let (Some(TAtomic::TNamedObject(object)), None) = (declared.next(), declared.next()) else {
+        return false;
+    };
+    let Some(type_params) = &object.type_params else {
+        return false;
+    };
+    let Some(classlike_info) = codebase.classlike_infos.get(&object.name) else {
+        return false;
+    };
+    let mut direct_uses = 0;
+    for (offset, type_param) in type_params.iter().enumerate() {
+        if let [atomic] = type_param.types.as_slice()
+            && is_param(atomic)
+        {
+            let variance = classlike_info.generic_variance.get(&offset);
+            if !matches!(variance, Some(Variance::Invariant)) {
+                return false;
+            }
+            direct_uses += 1;
+        }
+    }
+    // The type parameter must not be anywhere else in the declared type.
+    let templates = param_type.get_template_types();
+    let uses = templates.iter().filter(|atomic| is_param(atomic)).count();
+    direct_uses > 0
+        && uses == direct_uses
+        && templates
+            .iter()
+            .all(|atomic| matches!(atomic, TAtomic::TGenericParam(_)))
 }
 
 fn constrain_membership_templates(
