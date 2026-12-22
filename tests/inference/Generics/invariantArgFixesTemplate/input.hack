@@ -143,3 +143,24 @@ function calls(
 }
 function takes_num(num $n): void {}
 function takes_p(P $p): void {}
+
+final class MyRef<T> {
+    public function __construct(private T $value) {}
+    public function get(): T {
+        return $this->value;
+    }
+    public function set(T $value): void {
+        $this->value = $value;
+    }
+}
+
+// The empty Vector has no type of its own that has to fit Vector<int>.
+function untyped_value(?int $i): MyRef<Vector<int>> {
+    $ref = new MyRef(Vector {});
+    if ($i !== null) {
+        $values = $ref->get();
+        $values[] = $i;
+        $ref->set($values);
+    }
+    return $ref;
+}

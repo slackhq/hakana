@@ -244,7 +244,7 @@ impl StandinOpts<'_> {
 
 /// Whether a type argument was written or inferred, rather than filled in
 /// because nothing is known about it.
-fn is_evidence(ty: &TUnion) -> bool {
+pub fn is_evidence(ty: &TUnion) -> bool {
     !ty.is_nothing()
         && !type_variable::contains(ty)
         && !ty.any_child_node(|node| {
