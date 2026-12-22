@@ -1,0 +1,4 @@
+ERROR: LessSpecificNestedAnyArgumentType - input.hack:13:25 - Argument 2 of A::__construct expects vec<int>, parent type vec<any> provided
+ERROR: IncompatibleNestedAnyTypeParameters - input.hack:18:13 - Incompatible types found for type variable (vec<any> is not in vec<int>)
+ERROR: IncompatibleNestedAnyTypeParameters - input.hack:23:13 - Incompatible types found for type variable (shape('a' => any) is not in shape('a' => int))
+ERROR: IncompatibleTypeParameters - input.hack:29:13 - Incompatible types found for type variable (dict<arraykey, any> is not in vec<int>)

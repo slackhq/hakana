@@ -712,6 +712,7 @@ fn hack_error_covers_issue(hack_error: isize, issue_kind: &IssueKind) -> bool {
             issue_kind,
             IssueKind::FalsableReturnStatement
                 | IssueKind::ImpossibleAssignment
+                | IssueKind::IncompatibleNestedAnyTypeParameters
                 | IssueKind::IncompatibleTypeParameters
                 | IssueKind::InvalidArgument
                 | IssueKind::InvalidReturnStatement
@@ -759,6 +760,7 @@ fn hack_error_covers_issue(hack_error: isize, issue_kind: &IssueKind) -> bool {
         4163 => matches!(
             issue_kind,
             IssueKind::InvalidArgument
+                | IssueKind::IncompatibleNestedAnyTypeParameters
                 | IssueKind::IncompatibleTypeParameters
                 | IssueKind::InvalidReturnStatement
                 | IssueKind::LessSpecificArgument
@@ -796,6 +798,7 @@ fn hack_error_covers_issue(hack_error: isize, issue_kind: &IssueKind) -> bool {
         4057 | 4138 => matches!(
             issue_kind,
             IssueKind::InvalidArgument
+                | IssueKind::IncompatibleNestedAnyTypeParameters
                 | IssueKind::IncompatibleTypeParameters
                 | IssueKind::PossiblyInvalidArgument
                 | IssueKind::LessSpecificArgument

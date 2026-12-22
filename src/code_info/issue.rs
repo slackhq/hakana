@@ -40,6 +40,7 @@ pub enum IssueKind {
     ImpossibleNullTypeComparison,
     ImpossibleTruthinessCheck,
     ImpossibleTypeComparison,
+    IncompatibleNestedAnyTypeParameters,
     IncompatibleTypeParameters,
     InternalError,
     InterfaceSingleImplementor,
@@ -224,7 +225,8 @@ impl IssueKind {
     pub fn is_mixed_issue(&self) -> bool {
         matches!(
             self,
-            Self::LessSpecificNestedAnyArgumentType
+            Self::IncompatibleNestedAnyTypeParameters
+                | Self::LessSpecificNestedAnyArgumentType
                 | Self::LessSpecificNestedAnyReturnStatement
                 | Self::MixedAnyArgument
                 | Self::MixedAnyArrayAccess
