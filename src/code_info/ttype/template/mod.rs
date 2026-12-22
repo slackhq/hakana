@@ -89,6 +89,13 @@ pub struct TemplateBound {
      */
     pub equality_bound_classlike: Option<StrId>,
 
+    /**
+     * For an equality bound: the template can also be the nullable form of the type.
+     *
+     * An Out<?int> given for an Out<?T> leaves T to be either int or ?int
+     */
+    pub equal_or_nullable: bool,
+
     pub pos: Option<HPos>,
 }
 
@@ -104,6 +111,7 @@ impl TemplateBound {
             appearance_depth,
             arg_offset,
             equality_bound_classlike,
+            equal_or_nullable: false,
             pos: None,
         }
     }

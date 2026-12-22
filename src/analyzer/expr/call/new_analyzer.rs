@@ -8,7 +8,9 @@ use hakana_code_info::{EFFECT_WRITE_GLOBALS, GenericParent};
 
 use hakana_code_info::data_flow::node::DataFlowNode;
 use hakana_code_info::functionlike_info::FunctionLikeInfo;
-use hakana_code_info::ttype::template::standin_type_replacer::get_most_specific_type_from_bounds;
+use hakana_code_info::ttype::template::standin_type_replacer::{
+    get_most_specific_type_from_bounds, get_variable_bounds,
+};
 use hakana_str::StrId;
 use rustc_hash::FxHashMap;
 
@@ -499,13 +501,18 @@ fn analyze_named_constructor(
                         let upper_bound = (*map.iter().next().unwrap().1).clone();
 
                         let mut placeholder_lower_bounds = vec![];
+                        let mut placeholder_upper_bounds = vec![TemplateBound {
+                            pos: Some(statements_analyzer.get_hpos(pos)),
+                            ..TemplateBound::new(upper_bound, 0, None, None)
+                        }];
 
                         if let Some(bounds) = template_result.lower_bounds.get(template_name)
                             && let Some(bounds) =
                                 bounds.get(&GenericParent::ClassLike(classlike_name))
                         {
-                            for bound in bounds {
-                                let mut bound = bound.clone();
+                            let (lower_bounds, upper_bounds) = get_variable_bounds(bounds);
+                            placeholder_upper_bounds.extend(upper_bounds);
+                            for mut bound in lower_bounds {
                                 if bound.equality_bound_classlike.is_none() {
                                     // Widen a scalar initializer for future writes,
                                     // while retaining tuple/shape structure and
@@ -528,13 +535,7 @@ fn analyze_named_constructor(
                             placeholder_name.clone(),
                             TypeVariableBounds {
                                 lower_bounds: placeholder_lower_bounds,
-                                upper_bounds: vec![TemplateBound {
-                                    bound_type: upper_bound,
-                                    appearance_depth: 0,
-                                    arg_offset: None,
-                                    equality_bound_classlike: None,
-                                    pos: Some(statements_analyzer.get_hpos(pos)),
-                                }],
+                                upper_bounds: placeholder_upper_bounds,
                             },
                         );
                         constructor_variables.push(placeholder_name.clone());

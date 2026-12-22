@@ -9,7 +9,10 @@ use hakana_code_info::{
     t_union::TUnion,
     ttype::{
         comparison::{type_comparison_result::TypeComparisonResult, union_type_comparator},
-        template::{TemplateBound, TemplateResult, inferred_type_replacer},
+        template::{
+            TemplateBound, TemplateResult, inferred_type_replacer,
+            standin_type_replacer::get_variable_bounds,
+        },
         type_expander::{self, TypeExpansionOptions},
         type_variable::{self, TypeVariableBounds},
         wrap_atomic,
@@ -184,7 +187,8 @@ impl CallTemplateInference {
         analysis_data: &mut FunctionAnalysisData,
     ) {
         // Import argument inference without confusing an expected upper bound
-        // with a value supplied by an argument.
+        // with a value supplied by an argument. The upper bounds that arguments
+        // give are already there, from the constraints on them.
         for (param_name, entity, name) in &self.variables {
             if let Some(bounds) = templates
                 .lower_bounds
@@ -192,9 +196,9 @@ impl CallTemplateInference {
                 .and_then(|entities| entities.get(entity))
             {
                 let variable_bounds = analysis_data.type_variable_bounds.get_mut(name).unwrap();
-                for bound in bounds {
-                    if !variable_bounds.lower_bounds.contains(bound) {
-                        variable_bounds.lower_bounds.push(bound.clone());
+                for bound in get_variable_bounds(bounds).0 {
+                    if !variable_bounds.lower_bounds.contains(&bound) {
+                        variable_bounds.lower_bounds.push(bound);
                     }
                 }
             }

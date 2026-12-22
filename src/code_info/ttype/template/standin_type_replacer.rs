@@ -1,7 +1,7 @@
 use crate::t_atomic::{TGenericParam, TNamedObject};
 use crate::{GenericParent, function_context::FunctionLikeIdentifier};
 use crate::{
-    classlike_info::Variance,
+    classlike_info::{ClassLikeInfo, Variance},
     code_location::{FilePath, HPos},
     codebase_info::CodebaseInfo,
     data_flow::graph::{DataFlowGraph, GraphKind},
@@ -16,7 +16,7 @@ use crate::{
         get_arrayish_params, get_arraykey, get_mixed, get_mixed_any, get_mixed_maybe_from_loop,
         get_value_param, type_combiner,
         type_expander::{self, StaticClassType, TypeExpansionOptions},
-        wrap_atomic,
+        type_variable, wrap_atomic,
     },
 };
 use hakana_str::{Interner, StrId};
@@ -26,6 +26,23 @@ use std::sync::Arc;
 
 use super::{TemplateBound, TemplateResult, inferred_type_replacer};
 
+/// What a type found at an invariant position says about the type parameter
+/// that is declared there.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum InvariantEvidence {
+    /// The parameter is that type: an `Out<num>` given for an `Out<T>`.
+    Exact,
+    /// The parameter is that type or its nullable form: an `Out<?int>` given
+    /// for an `Out<?T>`.
+    ExactOrNullable,
+    /// The parameter has to include that type, but it can be wider: the type
+    /// given is still open. A `Box<_>` that has only had an int put in it can
+    /// become a `Box<num>`.
+    LowerBound,
+    /// The type is only a guess, used when there is nothing better.
+    Guess,
+}
+
 #[derive(Copy, Clone, Debug)]
 pub struct StandinOpts<'a> {
     pub calling_class: Option<StrId>,
@@ -33,8 +50,19 @@ pub struct StandinOpts<'a> {
     pub add_lower_bound: bool,  // false
     pub iteration_depth: usize, // 1
     pub appearance_depth: usize,
+    /// The class or newtype whose invariant type argument is being matched,
+    /// at any level above. Two types are equal only if all their parts are,
+    /// so everything inside an invariant type argument is invariant too.
+    pub invariant_in: Option<StrId>,
+    /// What the input type can say about a type parameter in such a position.
+    pub invariant_evidence: InvariantEvidence,
     pub closure_return_types: Option<&'a FxHashMap<(FilePath, u32), Vec<(TUnion, HPos)>>>,
 }
+
+/// The depth of a bound from a position that only asks for a subtype: the
+/// parameter itself, or a covariant position such as `vec<T>`. Types that are
+/// given outright (explicit and inherited type arguments) have depth 0.
+const PLAIN_APPEARANCE_DEPTH: usize = 1;
 
 impl Default for StandinOpts<'_> {
     fn default() -> Self {
@@ -43,7 +71,9 @@ impl Default for StandinOpts<'_> {
             calling_function: None,
             add_lower_bound: true,
             iteration_depth: 1,
-            appearance_depth: 1,
+            appearance_depth: PLAIN_APPEARANCE_DEPTH,
+            invariant_in: None,
+            invariant_evidence: InvariantEvidence::Exact,
             closure_return_types: None,
         }
     }
@@ -161,6 +191,75 @@ pub fn replace(
     new_union_type
 }
 
+impl StandinOpts<'_> {
+    /// For the declared bound of a type parameter: `T as Out<Tk>`. The type
+    /// given for T is a subtype of its bound, whatever position T is in.
+    fn for_param_bound(self) -> Self {
+        Self {
+            iteration_depth: self.iteration_depth + 1,
+            invariant_in: None,
+            ..self
+        }
+    }
+
+    /// For a type argument of a class or newtype.
+    fn for_type_argument(self, name: &StrId, variance: Option<&Variance>) -> Self {
+        Self {
+            iteration_depth: self.iteration_depth + 1,
+            invariant_in: self
+                .invariant_in
+                .or_else(|| matches!(variance, Some(Variance::Invariant)).then_some(*name)),
+            ..self
+        }
+    }
+
+    fn bound(
+        &self,
+        bound_type: TUnion,
+        arg_offset: Option<usize>,
+        pos: Option<HPos>,
+    ) -> TemplateBound {
+        let mut bound = TemplateBound {
+            bound_type,
+            appearance_depth: self.appearance_depth,
+            arg_offset,
+            equality_bound_classlike: None,
+            equal_or_nullable: false,
+            pos,
+        };
+        if self.invariant_in.is_some() && is_evidence(&bound.bound_type) {
+            match self.invariant_evidence {
+                InvariantEvidence::Exact => bound.equality_bound_classlike = self.invariant_in,
+                InvariantEvidence::ExactOrNullable => {
+                    bound.equality_bound_classlike = self.invariant_in;
+                    bound.equal_or_nullable = true;
+                }
+                InvariantEvidence::LowerBound => bound.appearance_depth = PLAIN_APPEARANCE_DEPTH,
+                InvariantEvidence::Guess => {}
+            }
+        }
+        bound
+    }
+}
+
+/// Whether a type argument was written or inferred, rather than filled in
+/// because nothing is known about it.
+pub fn is_evidence(ty: &TUnion) -> bool {
+    !ty.is_nothing()
+        && !type_variable::contains(ty)
+        && !ty.any_child_node(|node| {
+            matches!(
+                node,
+                TypeNode::Atomic(
+                    TAtomic::TMixedWithFlags(true, _)
+                        | TAtomic::TMixedFromLoopIsset
+                        | TAtomic::TArraykey { from_any: true }
+                        | TAtomic::TPlaceholder
+                )
+            )
+        })
+}
+
 fn handle_atomic_standin(
     atomic_type: &TAtomic,
     template_result: &mut TemplateResult,
@@ -193,6 +292,15 @@ fn handle_atomic_standin(
             defining_entity,
         )
     {
+        let opts = StandinOpts {
+            invariant_evidence: match opts.invariant_evidence {
+                InvariantEvidence::Exact if union_atomic_types.len() > 1 => {
+                    InvariantEvidence::ExactOrNullable
+                }
+                evidence => evidence,
+            },
+            ..opts
+        };
         return handle_template_param_standin(
             atomic_type,
             &normalized_key,
@@ -604,15 +712,10 @@ fn replace_atomic(
                         _ => None,
                     };
 
-                    let is_covariant =
-                        if let Some(classlike_info) = codebase.classlike_infos.get(name) {
-                            matches!(
-                                classlike_info.generic_variance.get(&offset),
-                                Some(Variance::Covariant)
-                            )
-                        } else {
-                            false
-                        };
+                    let variance = codebase
+                        .classlike_infos
+                        .get(name)
+                        .and_then(|classlike_info| classlike_info.generic_variance.get(&offset));
 
                     *type_param = self::replace(
                         type_param,
@@ -633,9 +736,8 @@ fn replace_atomic(
                         input_arg_pos,
                         StandinOpts {
                             appearance_depth: opts.appearance_depth
-                                + if is_covariant { 0 } else { 1 },
-                            iteration_depth: opts.iteration_depth + 1,
-                            ..opts
+                                + usize::from(!matches!(variance, Some(Variance::Covariant))),
+                            ..opts.for_type_argument(name, variance)
                         },
                     );
                 }
@@ -646,6 +748,7 @@ fn replace_atomic(
         TAtomic::TTypeAlias {
             ref mut type_params,
             ref name,
+            newtype,
             ..
         } => {
             if let Some(type_params) = type_params {
@@ -665,6 +768,12 @@ fn replace_atomic(
                 };
 
                 for (offset, type_param) in type_params.iter_mut().enumerate() {
+                    let variance = codebase
+                        .type_definitions
+                        .get(name)
+                        .filter(|_| newtype)
+                        .and_then(|definition| definition.generic_variance.get(&offset));
+
                     *type_param = self::replace(
                         type_param,
                         template_result,
@@ -678,10 +787,7 @@ fn replace_atomic(
                         },
                         input_arg_offset,
                         input_arg_pos,
-                        StandinOpts {
-                            iteration_depth: opts.iteration_depth + 1,
-                            ..opts
-                        },
+                        opts.for_type_argument(name, variance),
                     );
                 }
             }
@@ -715,7 +821,8 @@ fn replace_atomic(
                         input_arg_offset,
                         input_arg_pos,
                         StandinOpts {
-                            add_lower_bound: !opts.add_lower_bound,
+                            // equal types have equal params
+                            add_lower_bound: !opts.add_lower_bound || opts.invariant_in.is_some(),
                             ..opts
                         },
                     );
@@ -1026,10 +1133,7 @@ fn handle_template_param_standin(
                 input_type,
                 input_arg_offset,
                 input_arg_pos,
-                StandinOpts {
-                    iteration_depth: opts.iteration_depth + 1,
-                    ..opts
-                },
+                opts.for_param_bound(),
             );
         }
 
@@ -1122,10 +1226,7 @@ fn handle_template_param_standin(
         input_type,
         input_arg_offset,
         input_arg_pos,
-        StandinOpts {
-            iteration_depth: opts.iteration_depth + 1,
-            ..opts
-        },
+        opts.for_param_bound(),
     );
 
     if let Some(input_type) = input_type
@@ -1155,88 +1256,65 @@ fn handle_template_param_standin(
             return input_type.types.clone();
         }
 
-        if let Some(existing_lower_bounds) =
-            if let Some(mapped_bounds) = template_result.lower_bounds.get(&param_name_key) {
-                mapped_bounds.get(defining_entity)
-            } else {
-                None
-            }
-        {
-            let mut has_matching_lower_bound = false;
-
-            for existing_lower_bound in existing_lower_bounds {
-                let existing_depth = &existing_lower_bound.appearance_depth;
-                let existing_arg_offset = if existing_lower_bound.arg_offset.is_none() {
-                    &input_arg_offset
-                } else {
-                    &existing_lower_bound.arg_offset
-                };
-
-                if existing_depth == &opts.appearance_depth
-                    && &input_arg_offset == existing_arg_offset
-                    && existing_lower_bound.bound_type == input_type
-                    && existing_lower_bound.pos == input_arg_pos
-                    && existing_lower_bound.equality_bound_classlike.is_none()
-                {
-                    has_matching_lower_bound = true;
-                    break;
-                }
-            }
-
-            if !has_matching_lower_bound {
-                insert_bound_type(
-                    template_result,
-                    param_name_key,
-                    defining_entity,
-                    input_type,
-                    opts,
-                    input_arg_offset,
-                    input_arg_pos,
-                );
-            }
-        } else {
-            insert_bound_type(
-                template_result,
-                param_name_key,
-                defining_entity,
-                input_type.clone(),
-                opts,
-                input_arg_offset,
-                input_arg_pos,
-            );
+        let bound = opts.bound(
+            input_type.generalize_literals(),
+            input_arg_offset,
+            input_arg_pos,
+        );
+        let bounds = template_result
+            .lower_bounds
+            .entry(param_name_key)
+            .or_default()
+            .entry(*defining_entity)
+            .or_default();
+        if !bounds.contains(&bound) {
+            bounds.push(bound);
         }
     }
 
     atomic_types
 }
 
-fn insert_bound_type(
+/// Record what a class or type name says about a type parameter. The names
+/// given for one parameter are combined, whatever their depths. A name never
+/// changes the type of a parameter that an invariant position fixes.
+fn insert_class_bound(
     template_result: &mut TemplateResult,
-    param_name_key: StrId,
+    param_name: &StrId,
     defining_entity: &GenericParent,
-    input_type: TUnion,
-    opts: StandinOpts,
-    input_arg_offset: Option<usize>,
-    pos: Option<HPos>,
+    mut bound: TemplateBound,
+    codebase: &CodebaseInfo,
 ) {
-    // println!(
-    //     "inserting {} at depth {}",
-    //     input_type.get_id(None),
-    //     opts.depth
-    // );
-    template_result
+    let bounds = template_result
         .lower_bounds
-        .entry(param_name_key)
+        .entry(*param_name)
         .or_default()
         .entry(*defining_entity)
-        .or_default()
-        .push(TemplateBound {
-            bound_type: input_type.generalize_literals(),
-            appearance_depth: opts.appearance_depth,
-            arg_offset: input_arg_offset,
-            equality_bound_classlike: None,
-            pos,
-        });
+        .or_default();
+
+    // The type was given outright: a name does not change it.
+    if bounds.iter().any(|bound| bound.appearance_depth == 0) {
+        return;
+    }
+
+    if bound.equality_bound_classlike.is_none() {
+        let (equalities, others): (Vec<_>, Vec<_>) = std::mem::take(bounds)
+            .into_iter()
+            .partition(|bound| bound.equality_bound_classlike.is_some());
+        *bounds = equalities;
+        if !others.is_empty() {
+            bound.bound_type = add_union_type(
+                bound.bound_type,
+                &get_most_specific_type_from_bounds(&others, codebase),
+                codebase,
+                false,
+            );
+        }
+    }
+
+    if !bounds.contains(&bound) {
+        bounds.push(bound);
+    }
 }
 
 fn handle_template_param_class_standin(
@@ -1380,10 +1458,7 @@ fn handle_template_param_class_standin(
                 &generic_param.as_ref(),
                 input_arg_offset,
                 input_arg_pos,
-                StandinOpts {
-                    iteration_depth: opts.iteration_depth + 1,
-                    ..opts
-                },
+                opts.for_param_bound(),
             );
 
             atomic_type_as = if as_type_union.is_single() {
@@ -1393,40 +1468,32 @@ fn handle_template_param_class_standin(
             };
 
             if let Some(generic_param) = generic_param {
-                if let Some(template_bounds) = template_result
-                    .lower_bounds
-                    .get_mut(param_name)
-                    .unwrap_or(&mut FxHashMap::default())
-                    .get_mut(defining_entity)
-                {
-                    *template_bounds = vec![TemplateBound {
-                        bound_type: add_union_type(
-                            generic_param,
-                            &get_most_specific_type_from_bounds(template_bounds, codebase),
-                            codebase,
-                            false,
-                        ),
-                        appearance_depth: opts.appearance_depth,
-                        arg_offset: input_arg_offset,
-                        pos: input_arg_pos,
-                        equality_bound_classlike: None,
-                    }]
-                } else {
-                    template_result
-                        .lower_bounds
-                        .entry(*param_name)
-                        .or_default()
-                        .insert(
-                            *defining_entity,
-                            vec![TemplateBound {
-                                bound_type: generic_param,
-                                appearance_depth: opts.appearance_depth,
-                                arg_offset: input_arg_offset,
-                                pos: input_arg_pos,
-                                equality_bound_classlike: None,
-                            }],
-                        );
+                // The type of one name says little about an invariant position
+                let names_type = input_type.types.iter().all(|atomic| {
+                    matches!(
+                        atomic,
+                        TAtomic::TClassname { .. }
+                            | TAtomic::TClassPtr { .. }
+                            | TAtomic::TGenericClassname { .. }
+                            | TAtomic::TGenericClassPtr { .. }
+                    )
+                });
+                let bound = StandinOpts {
+                    invariant_evidence: if names_type {
+                        opts.invariant_evidence
+                    } else {
+                        InvariantEvidence::Guess
+                    },
+                    ..opts
                 }
+                .bound(generic_param, input_arg_offset, input_arg_pos);
+                insert_class_bound(
+                    template_result,
+                    param_name,
+                    defining_entity,
+                    bound,
+                    codebase,
+                );
             }
         } else {
             let template_type = template_result
@@ -1573,10 +1640,7 @@ fn handle_template_param_type_standin(
                 &generic_param.as_ref(),
                 input_arg_offset,
                 input_arg_pos,
-                StandinOpts {
-                    iteration_depth: opts.iteration_depth + 1,
-                    ..opts
-                },
+                opts.for_param_bound(),
             );
 
             atomic_type_as = if as_type_union.is_single() {
@@ -1586,40 +1650,27 @@ fn handle_template_param_type_standin(
             };
 
             if let Some(generic_param) = generic_param {
-                if let Some(template_bounds) = template_result
-                    .lower_bounds
-                    .get_mut(param_name)
-                    .unwrap_or(&mut FxHashMap::default())
-                    .get_mut(defining_entity)
-                {
-                    *template_bounds = vec![TemplateBound {
-                        bound_type: add_union_type(
-                            generic_param,
-                            &get_most_specific_type_from_bounds(template_bounds, codebase),
-                            codebase,
-                            false,
-                        ),
-                        appearance_depth: opts.appearance_depth,
-                        arg_offset: input_arg_offset,
-                        equality_bound_classlike: None,
-                        pos: input_arg_pos,
-                    }]
-                } else {
-                    template_result
-                        .lower_bounds
-                        .entry(*param_name)
-                        .or_default()
-                        .insert(
-                            *defining_entity,
-                            vec![TemplateBound {
-                                bound_type: generic_param,
-                                appearance_depth: opts.appearance_depth,
-                                arg_offset: input_arg_offset,
-                                equality_bound_classlike: None,
-                                pos: input_arg_pos,
-                            }],
-                        );
+                // The type of one name says little about an invariant position
+                let names_type = input_type
+                    .types
+                    .iter()
+                    .all(|atomic| matches!(atomic, TAtomic::TGenericTypename { .. }));
+                let bound = StandinOpts {
+                    invariant_evidence: if names_type {
+                        opts.invariant_evidence
+                    } else {
+                        InvariantEvidence::Guess
+                    },
+                    ..opts
                 }
+                .bound(generic_param, input_arg_offset, input_arg_pos);
+                insert_class_bound(
+                    template_result,
+                    param_name,
+                    defining_entity,
+                    bound,
+                    codebase,
+                );
             }
         } else {
             let template_type = template_result
@@ -1748,6 +1799,41 @@ pub fn get_actual_type_from_literal(
     }
 }
 
+/// The type arguments that a class passes to an ancestor, for a class that is
+/// named without type arguments of its own. Its own type parameters are then
+/// untyped: they are not the caller's.
+fn get_untyped_extended_params(
+    classlike_info: &ClassLikeInfo,
+    extended_params: &IndexMap<StrId, Arc<TUnion>>,
+    codebase: &CodebaseInfo,
+) -> Vec<TUnion> {
+    if classlike_info.template_types.is_empty() {
+        return extended_params.values().map(|v| (**v).clone()).collect();
+    }
+
+    let templates = TemplateResult::new(
+        IndexMap::new(),
+        classlike_info
+            .template_types
+            .iter()
+            .map(|(name, parents)| {
+                (
+                    *name,
+                    parents
+                        .iter()
+                        .map(|(parent, _)| (*parent, get_mixed_any()))
+                        .collect(),
+                )
+            })
+            .collect(),
+    );
+
+    extended_params
+        .values()
+        .map(|v| inferred_type_replacer::replace(v, &templates, codebase))
+        .collect()
+}
+
 fn template_types_contains<'a>(
     template_types: &'a IndexMap<StrId, Vec<(GenericParent, Arc<TUnion>)>>,
     param_name: &StrId,
@@ -1828,13 +1914,11 @@ fn find_matching_atomic_types_for_template(
                         matching_atomic_types.push(TAtomic::TClassname {
                             as_type: Box::new(TAtomic::TNamedObject(TNamedObject {
                                 name: *base_as_value,
-                                type_params: Some(
-                                    extended_params
-                                        .clone()
-                                        .into_iter()
-                                        .map(|(_, v)| (*v).clone())
-                                        .collect::<Vec<_>>(),
-                                ),
+                                type_params: Some(get_untyped_extended_params(
+                                    classlike_info,
+                                    extended_params,
+                                    codebase,
+                                )),
                                 is_this: false,
                                 remapped_params: false,
                             })),
@@ -1879,13 +1963,11 @@ fn find_matching_atomic_types_for_template(
                 {
                     matching_atomic_types.push(TAtomic::TNamedObject(TNamedObject {
                         name: *input_name,
-                        type_params: Some(
-                            extended_params
-                                .clone()
-                                .into_iter()
-                                .map(|(_, v)| (*v).clone())
-                                .collect::<Vec<TUnion>>(),
-                        ),
+                        type_params: Some(get_untyped_extended_params(
+                            classlike_info,
+                            extended_params,
+                            codebase,
+                        )),
                         is_this: false,
                         remapped_params: false,
                     }));
@@ -2287,10 +2369,90 @@ pub(crate) fn get_root_template_type(
     None
 }
 
+/// The bound that decides what a type parameter is, whatever its other bounds
+/// are: the first one from an invariant type argument, unless the type was
+/// given outright. The other bounds only have to fit that type. If they don't,
+/// the values they come from are at fault. That includes a second invariant
+/// type argument that is not the same: no type fits both.
+fn get_fixing_bound(lower_bounds: &[TemplateBound]) -> Option<&TemplateBound> {
+    if lower_bounds.iter().any(|bound| bound.appearance_depth == 0) {
+        return None;
+    }
+
+    let mut equalities = lower_bounds
+        .iter()
+        .filter(|bound| bound.equality_bound_classlike.is_some());
+    let first = equalities.next()?;
+    if first.equal_or_nullable {
+        return equalities
+            .find(|bound| !bound.equal_or_nullable)
+            .or(Some(first));
+    }
+    Some(first)
+}
+
+/// Whether every solution has to meet a bound of a parameter that is fixed.
+/// The bounds found while matching arguments include guesses, from a
+/// contravariant position or from an untyped argument. They can stand in for
+/// a parameter that has no other bound, but they are not constraints.
+fn is_constraint(bound: &TemplateBound) -> bool {
+    bound.equality_bound_classlike.is_some() || bound.appearance_depth <= PLAIN_APPEARANCE_DEPTH
+}
+
+fn has_null(ty: &TUnion) -> bool {
+    ty.types
+        .iter()
+        .any(|atomic| matches!(atomic, TAtomic::TNull))
+}
+
+/// The lower and upper bounds that a type variable for the parameter has to
+/// meet, from the bounds found while matching arguments.
+pub fn get_variable_bounds(
+    template_bounds: &[TemplateBound],
+) -> (Vec<TemplateBound>, Vec<TemplateBound>) {
+    let is_fixed = get_fixing_bound(template_bounds).is_some();
+    let mut lower_bounds = vec![];
+    let mut upper_bounds = vec![];
+
+    for bound in template_bounds {
+        if is_fixed && !is_constraint(bound) {
+            continue;
+        }
+        let mut bound = bound.clone();
+        if bound.equal_or_nullable {
+            // int <: T <: ?int
+            bound.equality_bound_classlike = None;
+            bound.equal_or_nullable = false;
+            bound.appearance_depth = PLAIN_APPEARANCE_DEPTH;
+            let mut upper_bound = bound.clone();
+            if !has_null(&upper_bound.bound_type) {
+                upper_bound.bound_type.types.push(TAtomic::TNull);
+            }
+            upper_bounds.push(upper_bound);
+        }
+        lower_bounds.push(bound);
+    }
+
+    (lower_bounds, upper_bounds)
+}
+
 pub fn get_most_specific_type_from_bounds(
     lower_bounds: &[TemplateBound],
     codebase: &CodebaseInfo,
 ) -> TUnion {
+    if let Some(fixing_bound) = get_fixing_bound(lower_bounds) {
+        let mut fixed_type = fixing_bound.bound_type.clone();
+        if fixing_bound.equal_or_nullable
+            && !has_null(&fixed_type)
+            && lower_bounds
+                .iter()
+                .any(|bound| is_constraint(bound) && has_null(&bound.bound_type))
+        {
+            fixed_type.types.push(TAtomic::TNull);
+        }
+        return fixed_type;
+    }
+
     let relevant_bounds = get_relevant_bounds(lower_bounds);
 
     if relevant_bounds.is_empty() {

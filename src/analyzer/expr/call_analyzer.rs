@@ -4,7 +4,7 @@ use hakana_code_info::code_location::HPos;
 use hakana_code_info::issue::{Issue, IssueKind};
 use hakana_code_info::ttype::comparison::type_comparison_result::TypeComparisonResult;
 use hakana_code_info::ttype::comparison::union_type_comparator;
-use hakana_code_info::ttype::template::standin_type_replacer::get_relevant_bounds;
+use hakana_code_info::ttype::template::standin_type_replacer::{get_relevant_bounds, is_evidence};
 use hakana_code_info::{
     EFFECT_CAN_THROW, EFFECT_IMPURE, EFFECT_PURE, EFFECT_WRITE_PROPS, GenericParent,
 };
@@ -181,7 +181,19 @@ pub(crate) fn reconcile_lower_bounds_with_upper_bounds(
         })
         .cloned()
         .collect::<Vec<_>>();
-    let relevant_lower_bounds = get_relevant_bounds(&lower_bounds);
+    let mut relevant_lower_bounds = get_relevant_bounds(&lower_bounds);
+    // A type that is fixed has to fit every other bound, at any depth. An
+    // untyped value such as an empty Vector says nothing about it.
+    if lower_bounds
+        .iter()
+        .any(|bound| bound.equality_bound_classlike.is_some())
+    {
+        for bound in &lower_bounds {
+            if is_evidence(&bound.bound_type) && !relevant_lower_bounds.contains(&bound) {
+                relevant_lower_bounds.push(bound);
+            }
+        }
+    }
 
     let mut has_issue = false;
 
@@ -318,7 +330,7 @@ pub(crate) fn reconcile_lower_bounds_with_upper_bounds(
                 statements_analyzer.get_file_path_actual(),
             );
         } else {
-            'outer: for lower_bound in &lower_bounds {
+            'outer: for lower_bound in relevant_lower_bounds {
                 if lower_bound.equality_bound_classlike.is_none() {
                     for bound_with_equality in &bounds_with_equality {
                         if union_type_comparator::is_contained_by(
@@ -345,7 +357,7 @@ pub(crate) fn reconcile_lower_bounds_with_upper_bounds(
                                 lower_bound.bound_type.get_id(Some(interner)),
                                 equality_strings.join(", "),
                             ),
-                            pos,
+                            lower_bound.pos.unwrap_or(pos),
                             &None,
                         ),
                         statements_analyzer.get_config(),

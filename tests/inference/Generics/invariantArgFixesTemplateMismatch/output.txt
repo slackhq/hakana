@@ -1,0 +1,27 @@
+ERROR: InvalidArgument - input.hack:30:31 - Argument 2 of NullArg::__construct expects num, different type string(x) provided
+ERROR: InvalidArgument - input.hack:34:30 - Argument 2 of VecArg::__construct expects num, different type string(x) provided
+ERROR: InvalidArgument - input.hack:38:30 - Argument 2 of VecOut::__construct expects num, different type string(x) provided
+ERROR: InvalidArgument - input.hack:42:28 - Argument 2 of Deep::__construct expects num, different type string(x) provided
+ERROR: InvalidArgument - input.hack:46:30 - Argument 2 of InSink::__construct expects num, different type string(x) provided
+ERROR: InvalidArgument - input.hack:50:31 - Argument 2 of OutSink::__construct expects num, different type string(x) provided
+ERROR: InvalidArgument - input.hack:54:29 - Argument 2 of OutFn::__construct expects num, different type string(x) provided
+ERROR: LessSpecificArgument - input.hack:58:28 - Argument 2 of Name::__construct expects classname<C>, parent type P::class provided
+ERROR: IncompatibleTypeParameters - input.hack:58:28 - Incompatible types found for type variable (P is not in C)
+ERROR: LessSpecificArgument - input.hack:62:29 - Argument 1 of NameFirst::__construct expects classname<C>, parent type P::class provided
+ERROR: IncompatibleTypeParameters - input.hack:62:29 - Incompatible types found for type variable (P is not in C)
+ERROR: IncompatibleTypeParameters - input.hack:66:31 - Incompatible types found for type variable (string is not in num)
+ERROR: InvalidArgument - input.hack:70:29 - Argument 2 of Bound::__construct expects num, different type string(x) provided
+ERROR: IncompatibleTypeParameters - input.hack:74:23 - Incompatible types found for type variable (must have only one of num, int)
+ERROR: PossiblyInvalidArgument - input.hack:75:27 - Argument 2 of Two::__construct expects Out<int>, possibly different type Out<num> provided
+ERROR: IncompatibleTypeParameters - input.hack:80:13 - Incompatible types found for type variable (literal-string is not in num)
+ERROR: IncompatibleTypeParameters - input.hack:84:24 - Type num should be a subtype of ?int
+ERROR: PossiblyInvalidArgument - input.hack:85:28 - Argument 2 of Two2::__construct expects Out<?int>, possibly different type Out<?num> provided
+ERROR: InvalidArgument - input.hack:96:21 - Argument 2 of f expects num, different type string(x) provided
+ERROR: InvalidArgument - input.hack:97:25 - Argument 2 of fnull expects num, different type string(x) provided
+ERROR: InvalidArgument - input.hack:98:24 - Argument 2 of fvec expects num, different type string(x) provided
+ERROR: InvalidArgument - input.hack:99:23 - Argument 2 of ffn expects num, different type string(x) provided
+ERROR: LessSpecificArgument - input.hack:100:25 - Argument 2 of fname expects classname<C>, parent type P::class provided
+ERROR: IncompatibleTypeParameters - input.hack:100:25 - Type P should be a subtype of C
+ERROR: IncompatibleTypeParameters - input.hack:101:20 - Type num should be a subtype of int
+ERROR: InvalidArgument - input.hack:102:41 - Argument 2 of fcb expects num, different type string(x) provided
+ERROR: PossiblyInvalidArgument - input.hack:104:15 - Argument 1 of takes_int expects int, possibly different type num provided
