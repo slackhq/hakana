@@ -105,4 +105,10 @@ pub fn handle(
             &successful_run_data.interner,
         );
     }
+
+    // The process exits after this command. Freeing the dataflow graph and the
+    // codebase takes seconds on one core for a large codebase, and the
+    // operating system takes the memory back at exit anyway.
+    std::mem::forget(analysis_result);
+    std::mem::forget(successful_run_data);
 }

@@ -257,6 +257,16 @@ fn find_paths_to_sinks(
     if ignored_pairs.is_some() {
         dedupe_reports(new_issues, first_issue, report_states);
     }
+
+    // Freeing the visited set and the last frontier (and through it each node
+    // on a path to it) takes seconds on one core for a large program. Free them
+    // on another thread, so that the caller can report the issues meanwhile.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let visited = (sources, seen_sources, sink_reachable);
+        // If no thread can start, the closure is dropped here, and the data with it.
+        let _ = std::thread::Builder::new().spawn(move || drop(visited));
+    }
 }
 
 /// A private pool respects --threads without changing Rayon's process-wide pool.
