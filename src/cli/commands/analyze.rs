@@ -315,6 +315,11 @@ pub async fn handle(
         || {},
     );
 
+    if let Err(error) = &result {
+        eprintln!("Analysis failed: {error}");
+        *had_error = true;
+    }
+
     if let Ok((analysis_result, successful_run_data)) = result {
         if print_symbol_usages {
             let interner = &successful_run_data.interner;
