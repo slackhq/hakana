@@ -72,6 +72,11 @@ impl Default for SecurityConfig {
 }
 
 impl SecurityConfig {
+    /// The "SourceType -> SinkType" pairs of `ignore_sink_files`, with their file patterns.
+    pub fn ignore_sink_files(&self) -> &FxHashMap<String, Vec<glob::Pattern>> {
+        &self.ignore_sink_files
+    }
+
     pub fn new() -> Self {
         Self {
             ignore_test_files: false,

@@ -12,13 +12,14 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::config::Config;
+use hakana_code_info::code_location::FilePath;
 use hakana_code_info::data_flow::graph::DataFlowGraph;
 use hakana_code_info::data_flow::path::ArrayDataKind;
 use hakana_code_info::data_flow::path::PathKind;
 use hakana_code_info::data_flow::tainted_node::TaintedNode;
 use hakana_code_info::issue::Issue;
 use hakana_code_info::issue::IssueKind;
-use hakana_code_info::taint::{SinkType, get_sinks_for_sources};
+use hakana_code_info::taint::{SinkType, SourceType, get_sinks_for_sources};
 
 pub fn find_tainted_data(
     graph: &DataFlowGraph,
@@ -101,6 +102,18 @@ fn find_paths_to_sinks(
     prune_unreachable: bool,
     threads: u8,
 ) {
+    let ignored_pairs = match_sinks
+        .then(|| IgnoredSinkPairs::new(config, graph))
+        .flatten();
+    if let Some(ignored_pairs) = &ignored_pairs {
+        sources = sources
+            .into_iter()
+            .map(|source| ignored_pairs.with_source_file(source, interner))
+            .collect();
+    }
+    let first_issue = new_issues.len();
+    let mut report_states = vec![];
+
     // Backward BFS is deliberately context-insensitive: it over-approximates
     // reachability. The forward BFS still validates every field, sanitizer and
     // call-context transition, so pruning cannot create an invalid witness.
@@ -148,9 +161,11 @@ fn find_paths_to_sinks(
                             config,
                             &uri_prefix_functions,
                             sink_reachable.as_ref(),
+                            ignored_pairs.as_ref(),
                             match_sinks,
                             interner,
                             new_issues,
+                            &mut report_states,
                             &mut |id, destination| {
                                 if seen_sources.insert(id) {
                                     if let Some(pos) = &destination.pos {
@@ -176,9 +191,11 @@ fn find_paths_to_sinks(
                                 config,
                                 &uri_prefix_functions,
                                 sink_reachable.as_ref(),
+                                ignored_pairs.as_ref(),
                                 match_sinks,
                                 interner,
                                 &mut expansion.issues,
+                                &mut expansion.report_states,
                                 &mut |id, destination| {
                                     if !seen_sources.contains(&id) {
                                         expansion.destinations.push((id, Arc::new(destination)));
@@ -190,6 +207,7 @@ fn find_paths_to_sinks(
                         for expansion in expansions {
                             actual_source_count += expansion.source_count;
                             new_issues.extend(expansion.issues);
+                            report_states.extend(expansion.report_states);
                             for (id, destination) in expansion.destinations {
                                 if seen_sources.insert(id) {
                                     if let Some(pos) = &destination.pos {
@@ -234,6 +252,10 @@ fn find_paths_to_sinks(
                 break;
             }
         }
+    }
+
+    if ignored_pairs.is_some() {
+        dedupe_reports(new_issues, first_issue, report_states);
     }
 }
 
@@ -299,6 +321,7 @@ impl FrontierExecutor {
 struct Expansion {
     destinations: Vec<(String, Arc<TaintedNode>)>,
     issues: Vec<Issue>,
+    report_states: Vec<String>,
     source_count: usize,
 }
 
@@ -310,9 +333,11 @@ fn expand_source(
         hakana_code_info::functionlike_identifier::FunctionLikeIdentifier,
     >,
     sink_reachable: Option<&FxHashSet<DataFlowNodeId>>,
+    ignored_pairs: Option<&IgnoredSinkPairs>,
     match_sinks: bool,
     interner: &Interner,
     new_issues: &mut Vec<Issue>,
+    report_states: &mut Vec<String>,
     visit: &mut impl FnMut(String, TaintedNode),
 ) -> usize {
     let now = log_enabled!(Level::Debug).then(Instant::now);
@@ -326,7 +351,9 @@ fn expand_source(
             &generated_source,
             &source.taint_sinks,
             new_issues,
+            report_states,
             sink_reachable,
+            ignored_pairs,
             match_sinks,
             interner,
             visit,
@@ -453,7 +480,9 @@ fn get_child_nodes(
     generated_source: &Arc<TaintedNode>,
     source_taints: &Vec<SinkType>,
     new_issues: &mut Vec<Issue>,
+    report_states: &mut Vec<String>,
     sink_reachable: Option<&FxHashSet<DataFlowNodeId>>,
+    ignored_pairs: Option<&IgnoredSinkPairs>,
     match_sinks: bool,
     interner: &Interner,
     visit: &mut impl FnMut(String, TaintedNode),
@@ -625,6 +654,10 @@ fn get_child_nodes(
             });
 
             new_destination.path_types = new_path_types;
+            if let Some(ignored_pairs) = ignored_pairs {
+                new_destination.ignored_sink_pairs =
+                    ignored_pairs.after_step(generated_source, &new_destination, interner);
+            }
 
             if match_sinks
                 && !new_destination.has_unread_resource_content()
@@ -644,15 +677,19 @@ fn get_child_nodes(
                 }
 
                 if !matching_sinks.is_empty() {
+                    // States that differ only in their ignored pairs report a finding once,
+                    // as the one state that they were before (`dedupe_reports`).
+                    let state = ignored_pairs.map(|_| {
+                        unmasked_state(generated_source, interner)
+                            + "|"
+                            + &unmasked_state(&new_destination, interner)
+                    });
                     let taint_sources = new_destination.get_taint_sources().to_vec();
                     for taint_source in &taint_sources {
                         for matching_sink in &matching_sinks {
-                            if !config.allow_data_from_source_in_file(
-                                taint_source,
-                                matching_sink,
-                                &new_destination,
-                                interner,
-                            ) || !config.allow_issue_kind_in_file(
+                            if ignored_pairs.is_some_and(|pairs| {
+                                pairs.ignores(taint_source, matching_sink, &new_destination)
+                            }) || !config.allow_issue_kind_in_file(
                                 &IssueKind::TaintedData(Box::new(matching_sink.clone())),
                                 interner.lookup(&sink_pos.file_path.0),
                             ) {
@@ -673,11 +710,18 @@ fn get_child_nodes(
                                 *sink_pos,
                                 &None,
                             ));
+                            if let Some(state) = &state {
+                                report_states
+                                    .push(format!("{state}|{taint_source}|{matching_sink}"));
+                            }
                         }
                     }
                 }
             }
 
+            if let Some(ignored_pairs) = ignored_pairs {
+                ignored_pairs.keep_relevant(&mut new_destination);
+            }
             let source_id = new_destination.get_unique_source_id(interner);
 
             // Reporting and clearing matched sinks must happen before either
@@ -685,6 +729,196 @@ fn get_child_nodes(
             visit(source_id, new_destination);
         }
     }
+}
+
+/// The pairs of `security_analysis.ignore_sink_files`, one bit each. A finding is reported if at
+/// least one path, under the rules of the search, from a source of that kind to that sink
+/// passes no file of the pair. The search keeps the first path that reaches a state, so the
+/// pairs whose files a path has passed are part of its state
+/// (`TaintedNode::ignored_sink_pairs`): otherwise a path through such a file that arrives first
+/// would hide the finding of a path that does not pass one.
+struct IgnoredSinkPairs<'a> {
+    pairs: Vec<IgnoredSinkPair<'a>>,
+    /// The bits of the pairs whose sink kind an edge can add to a path again.
+    addable: Vec<u64>,
+}
+
+struct IgnoredSinkPair<'a> {
+    source: &'a str,
+    sink: &'a str,
+    patterns: &'a [glob::Pattern],
+}
+
+impl<'a> IgnoredSinkPairs<'a> {
+    fn new(config: &'a Config, graph: &DataFlowGraph) -> Option<Self> {
+        let mut pairs: Vec<_> = config
+            .security_config
+            .ignore_sink_files()
+            .iter()
+            .filter_map(|(pair, patterns)| {
+                let (source, sink) = pair.split_once(" -> ")?;
+                Some(IgnoredSinkPair {
+                    source,
+                    sink,
+                    patterns: patterns.as_slice(),
+                })
+            })
+            .collect();
+        if pairs.is_empty() {
+            return None;
+        }
+        pairs.sort_by(|a, b| (a.source, a.sink).cmp(&(b.source, b.sink)));
+
+        let mut addable_sinks = FxHashSet::default();
+        for edges in graph.forward_edges.values() {
+            for path in edges.values().flatten() {
+                addable_sinks.extend(path.added_taints.iter().map(|sink| sink.to_string()));
+                for (_, to) in &path.source_transforms {
+                    addable_sinks.extend(
+                        get_sinks_for_sources(to)
+                            .into_iter()
+                            .map(|sink| sink.to_string()),
+                    );
+                }
+            }
+        }
+        let mut addable = vec![0; pairs.len().div_ceil(64)];
+        for (bit, pair) in pairs.iter().enumerate() {
+            if addable_sinks.contains(pair.sink) {
+                addable[bit / 64] |= 1 << (bit % 64);
+            }
+        }
+        Some(Self { pairs, addable })
+    }
+
+    /// The bits of the pairs whose files include `file`, or `None`.
+    fn file_bits(&self, file: FilePath, interner: &Interner) -> Option<Vec<u64>> {
+        let path = interner.lookup(&file.0);
+        let mut bits: Option<Vec<u64>> = None;
+        for (bit, pair) in self.pairs.iter().enumerate() {
+            if pair.patterns.iter().any(|pattern| pattern.matches(path)) {
+                bits.get_or_insert_with(|| vec![0; self.addable.len()])[bit / 64] |=
+                    1 << (bit % 64);
+            }
+        }
+        bits
+    }
+
+    fn with_source_file(&self, source: Arc<TaintedNode>, interner: &Interner) -> Arc<TaintedNode> {
+        let file_bits = source
+            .pos
+            .as_ref()
+            .and_then(|pos| self.file_bits(pos.file_path, interner));
+        let Some(bits) = file_bits.and_then(|bits| self.relevant(&source.taint_sinks, bits)) else {
+            return source;
+        };
+        let mut source = (*source).clone();
+        source.ignored_sink_pairs = Some(Arc::new(bits));
+        Arc::new(source)
+    }
+
+    /// The bits of a new step: those of the path so far and those of the step's file.
+    /// A step in the file of the step before adds nothing.
+    fn after_step(
+        &self,
+        previous: &TaintedNode,
+        step: &TaintedNode,
+        interner: &Interner,
+    ) -> Option<Arc<Vec<u64>>> {
+        let inherited = previous.ignored_sink_pairs.clone();
+        let Some(pos) = &step.pos else {
+            return inherited;
+        };
+        if previous.pos.as_ref().map(|previous| previous.file_path) == Some(pos.file_path) {
+            return inherited;
+        }
+        let Some(file_bits) = self.file_bits(pos.file_path, interner) else {
+            return inherited;
+        };
+        let mut bits = inherited.map_or_else(Vec::new, |bits| bits.to_vec());
+        bits.resize(bits.len().max(file_bits.len()), 0);
+        for (word, file_word) in bits.iter_mut().zip(&file_bits) {
+            *word |= file_word;
+        }
+        trimmed(bits).map(Arc::new)
+    }
+
+    /// Whether the path to `node` passed a file of the pair `source -> sink`.
+    fn ignores(&self, source: &SourceType, sink: &SinkType, node: &TaintedNode) -> bool {
+        let Some(bits) = &node.ignored_sink_pairs else {
+            return false;
+        };
+        let (source, sink) = (source.to_string(), sink.to_string());
+        self.pairs.iter().enumerate().any(|(bit, pair)| {
+            pair.source == source
+                && pair.sink == sink
+                && bits
+                    .get(bit / 64)
+                    .is_some_and(|word| word & (1 << (bit % 64)) != 0)
+        })
+    }
+
+    /// Drops the bits that can no longer change a finding: those of a pair whose sink kind the
+    /// path does not carry and that no edge can add again. States that differ only there merge.
+    fn keep_relevant(&self, node: &mut TaintedNode) {
+        let Some(bits) = &node.ignored_sink_pairs else {
+            return;
+        };
+        let kept = self.relevant(&node.taint_sinks, bits.to_vec());
+        if kept.as_deref() != Some(bits.as_slice()) {
+            node.ignored_sink_pairs = kept.map(Arc::new);
+        }
+    }
+
+    fn relevant(&self, sinks: &[SinkType], mut bits: Vec<u64>) -> Option<Vec<u64>> {
+        let sinks: Vec<String> = sinks.iter().map(|sink| sink.to_string()).collect();
+        for (bit, pair) in self.pairs.iter().enumerate() {
+            let (word, mask) = (bit / 64, 1u64 << (bit % 64));
+            if word >= bits.len() {
+                break;
+            }
+            if bits[word] & mask != 0
+                && self.addable[word] & mask == 0
+                && !sinks.iter().any(|sink| sink == pair.sink)
+            {
+                bits[word] &= !mask;
+            }
+        }
+        trimmed(bits)
+    }
+}
+
+/// `bits` without its zero words at the end, or `None` when no bit is set, so that equal sets
+/// of bits give equal visit keys.
+fn trimmed(mut bits: Vec<u64>) -> Option<Vec<u64>> {
+    while bits.last() == Some(&0) {
+        bits.pop();
+    }
+    (!bits.is_empty()).then_some(bits)
+}
+
+/// The visit key of `node` without its ignored pairs.
+fn unmasked_state(node: &TaintedNode, interner: &Interner) -> String {
+    if node.ignored_sink_pairs.is_none() {
+        return node.get_unique_source_id(interner);
+    }
+    let mut node = node.clone();
+    node.ignored_sink_pairs = None;
+    node.get_unique_source_id(interner)
+}
+
+/// Keeps, from `first`, the first issue of each of `report_states` (one for each issue), in
+/// frontier order. States that differ only in their ignored pairs were one state before the
+/// pairs were part of the state, and that state reported each finding once.
+fn dedupe_reports(issues: &mut Vec<Issue>, first: usize, report_states: Vec<String>) {
+    let mut seen = FxHashSet::default();
+    let mut states = report_states.into_iter();
+    let mut index = 0;
+    issues.retain(|_| {
+        let keep = index < first || states.next().is_none_or(|state| seen.insert(state));
+        index += 1;
+        keep
+    });
 }
 
 fn transform_sources(
@@ -1421,6 +1655,635 @@ mod security_search_tests {
         let config = Config::new("project".into(), FxHashSet::default());
         let issues = check_worker_equivalence(sources, &graph, &config, &interner, false);
         assert_eq!(issues.len(), 1052);
+    }
+
+    /// A config with `security_analysis.ignore_sink_files` set to `pairs`, a JSON object.
+    fn config_ignoring_sink_files(pairs: &str, interner: &mut Interner) -> Config {
+        static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let mut config = Config::new("project".into(), FxHashSet::default());
+        let path = std::env::temp_dir().join(format!(
+            "hakana-ignore-sink-files-{}-{}.json",
+            std::process::id(),
+            COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        ));
+        std::fs::write(
+            &path,
+            format!(r#"{{"security_analysis":{{"ignore_files":[],"ignore_sink_files":{pairs}}}}}"#),
+        )
+        .unwrap();
+        let loaded = config.update_from_file(&"project".into(), &path, interner);
+        std::fs::remove_file(path).unwrap();
+        loaded.unwrap();
+        config
+    }
+
+    fn in_file(interner: &mut Interner, file: &str) -> HPos {
+        HPos {
+            file_path: FilePath(interner.intern(format!("project/{file}"))),
+            ..position(interner)
+        }
+    }
+
+    fn add_source(
+        graph: &mut DataFlowGraph,
+        name: &str,
+        kinds: Vec<SourceType>,
+        pos: HPos,
+    ) -> Arc<TaintedNode> {
+        let node = DataFlowNode {
+            id: DataFlowNodeId::String(name.into()),
+            kind: DataFlowNodeKind::TaintSource {
+                pos: Some(pos),
+                types: kinds,
+            },
+        };
+        let source = Arc::new(TaintedNode::from(&node));
+        graph.add_node(node);
+        source
+    }
+
+    fn add_sink(
+        graph: &mut DataFlowGraph,
+        name: &str,
+        kind: SinkType,
+        pos: HPos,
+    ) -> DataFlowNodeId {
+        let id = DataFlowNodeId::String(name.into());
+        graph.add_node(DataFlowNode {
+            id: id.clone(),
+            kind: DataFlowNodeKind::TaintSink {
+                pos,
+                types: vec![kind],
+            },
+        });
+        id
+    }
+
+    /// Each source reaches `join` in `depth` edges, over vertices in its own file; `join`
+    /// reaches each sink. Sources are in test.hack.
+    fn ignore_test_graph(
+        interner: &mut Interner,
+        sources: &[(&str, SourceType, &str)],
+        depth: usize,
+        sinks: &[(&str, SinkType)],
+    ) -> (DataFlowGraph, Vec<Arc<TaintedNode>>) {
+        let pos = position(interner);
+        let mut graph = DataFlowGraph::new(GraphKind::WholeProgram(WholeProgramKind::Taint));
+        let join = vertex(&mut graph, DataFlowNodeId::String("join".into()), pos);
+        for (name, kind) in sinks {
+            let sink = add_sink(&mut graph, name, kind.clone(), pos);
+            graph.add_path(&join, &sink, PathKind::Default, vec![], vec![]);
+        }
+        let mut tainted = vec![];
+        for (name, kind, file) in sources {
+            let file_pos = in_file(interner, file);
+            let source = add_source(&mut graph, name, vec![kind.clone()], pos);
+            let mut previous = source.id.clone();
+            for step in 1..depth {
+                let next = vertex(
+                    &mut graph,
+                    DataFlowNodeId::String(format!("{name}-{step}")),
+                    file_pos,
+                );
+                graph.add_path(&previous, &next, PathKind::Default, vec![], vec![]);
+                previous = next;
+            }
+            graph.add_path(&previous, &join, PathKind::Default, vec![], vec![]);
+            tainted.push(source);
+        }
+        (graph, tainted)
+    }
+
+    /// Each order of `items`.
+    fn orders<T: Clone>(items: &[T]) -> Vec<Vec<T>> {
+        if items.len() <= 1 {
+            return vec![items.to_vec()];
+        }
+        let mut all = vec![];
+        for (index, item) in items.iter().enumerate() {
+            let mut rest = items.to_vec();
+            rest.remove(index);
+            for mut order in orders(&rest) {
+                order.insert(0, item.clone());
+                all.push(order);
+            }
+        }
+        all
+    }
+
+    /// The issues of each source order, with 1 and 4 workers.
+    fn issues_in_each_order(
+        sources: &[Arc<TaintedNode>],
+        graph: &DataFlowGraph,
+        config: &Config,
+        interner: &Interner,
+    ) -> Vec<Vec<Issue>> {
+        let mut all = vec![];
+        for order in orders(sources) {
+            for threads in [1, 4] {
+                let mut issues = vec![];
+                find_paths_to_sinks(
+                    order.clone(),
+                    graph,
+                    config,
+                    &mut issues,
+                    true,
+                    interner,
+                    true,
+                    threads,
+                );
+                all.push(issues);
+            }
+        }
+        all
+    }
+
+    /// The findings without their paths: "Data from ... found its way to ...", by sink.
+    fn without_paths(issues: &[Issue]) -> std::collections::BTreeSet<String> {
+        issues
+            .iter()
+            .map(|issue| {
+                format!(
+                    "{}:{} {}",
+                    issue.pos.start_offset,
+                    issue.pos.file_path.0.0,
+                    issue.description.split(" using path ").next().unwrap()
+                )
+            })
+            .collect()
+    }
+
+    /// Every path from each source to each sink, without merging states: a finding for each
+    /// source kind and sink kind that the path carries at the sink, unless the path passed a
+    /// file of that pair. Graphs without cycles only.
+    fn findings_on_every_path(
+        sources: &[Arc<TaintedNode>],
+        graph: &DataFlowGraph,
+        config: &Config,
+        interner: &Interner,
+    ) -> std::collections::BTreeSet<String> {
+        let mut findings = std::collections::BTreeSet::new();
+        let mut paths: Vec<Arc<TaintedNode>> = sources.to_vec();
+        while let Some(node) = paths.pop() {
+            let Some(edges) = graph.forward_edges.get(&node.id) else {
+                continue;
+            };
+            for (to, edge_paths) in edges {
+                for edge in edge_paths {
+                    let (transformed, mut taints) = transform_sources(
+                        node.get_taint_sources(),
+                        &node.taint_sinks,
+                        &edge.source_transforms,
+                    );
+                    taints.extend(edge.added_taints.clone());
+                    taints.retain(|taint| !edge.removed_taints.contains(taint));
+                    let destination = graph
+                        .vertices
+                        .get(to)
+                        .or_else(|| graph.sinks.get(to))
+                        .unwrap();
+                    let mut next = TaintedNode::from(destination);
+                    next.previous = Some(node.clone());
+                    if !transformed.is_empty() {
+                        next.taint_sources = transformed;
+                    }
+                    let mut carried = taints.clone();
+                    if let DataFlowNodeKind::TaintSink { types, pos } = &destination.kind {
+                        for sink in types.iter().filter(|sink| taints.contains(*sink)) {
+                            for source in next.get_taint_sources() {
+                                if config
+                                    .allow_data_from_source_in_file(source, sink, &next, interner)
+                                {
+                                    findings.insert(format!(
+                                        "{}:{} Data from {} found its way to {}",
+                                        pos.start_offset,
+                                        pos.file_path.0.0,
+                                        source.get_error_message(),
+                                        sink.get_error_message()
+                                    ));
+                                    carried.retain(|taint| taint != sink);
+                                }
+                            }
+                        }
+                    }
+                    next.taint_sinks = carried;
+                    paths.push(Arc::new(next));
+                }
+            }
+        }
+        findings
+    }
+
+    /// The findings of each order equal those of every path, each reported once.
+    fn assert_union_of_all_paths(
+        sources: &[Arc<TaintedNode>],
+        graph: &DataFlowGraph,
+        config: &Config,
+        interner: &Interner,
+        expected: usize,
+    ) -> Vec<Vec<Issue>> {
+        let every_path = findings_on_every_path(sources, graph, config, interner);
+        assert_eq!(every_path.len(), expected, "{every_path:?}");
+        let all = issues_in_each_order(sources, graph, config, interner);
+        for issues in &all {
+            assert_eq!(without_paths(issues), every_path, "{issues:?}");
+            assert_eq!(
+                issues.len(),
+                every_path.len(),
+                "reported more than once: {issues:?}"
+            );
+        }
+        all
+    }
+
+    #[test]
+    fn ignored_sink_file_on_one_path_does_not_hide_another_path() {
+        let mut interner = Interner::default();
+        let config = config_ignoring_sink_files(
+            r#"{"UriRequestHeader -> HtmlTag":["ignored.hack"]}"#,
+            &mut interner,
+        );
+        let (graph, sources) = ignore_test_graph(
+            &mut interner,
+            &[
+                (
+                    "through-ignored",
+                    SourceType::UriRequestHeader,
+                    "ignored.hack",
+                ),
+                ("reported", SourceType::UriRequestHeader, "clean.hack"),
+            ],
+            2,
+            &[("html", SinkType::HtmlTag)],
+        );
+        for issues in assert_union_of_all_paths(&sources, &graph, &config, &interner, 1) {
+            assert!(issues[0].description.contains(" using path reported ("));
+        }
+    }
+
+    #[test]
+    fn ignored_sink_files_of_two_pairs_on_three_paths_meeting_deeper() {
+        let mut interner = Interner::default();
+        let config = config_ignoring_sink_files(
+            r#"{"UriRequestHeader -> HtmlTag":["html-reviewed.hack"],
+                "UriRequestHeader -> Sql":["sql-reviewed.hack"]}"#,
+            &mut interner,
+        );
+        let (graph, sources) = ignore_test_graph(
+            &mut interner,
+            &[
+                (
+                    "html-reviewed",
+                    SourceType::UriRequestHeader,
+                    "html-reviewed.hack",
+                ),
+                (
+                    "sql-reviewed",
+                    SourceType::UriRequestHeader,
+                    "sql-reviewed.hack",
+                ),
+                ("clean", SourceType::UriRequestHeader, "clean.hack"),
+            ],
+            3,
+            &[("html", SinkType::HtmlTag), ("sql", SinkType::Sql)],
+        );
+        // Three states at `join`, but each finding once.
+        for issues in assert_union_of_all_paths(&sources, &graph, &config, &interner, 2) {
+            let html = SinkType::HtmlTag.get_error_message();
+            for issue in &issues {
+                let to_html = issue
+                    .description
+                    .contains(&format!("found its way to {html} "));
+                let source = if to_html {
+                    "html-reviewed ("
+                } else {
+                    "sql-reviewed ("
+                };
+                assert!(
+                    !issue.description.contains(&format!(" using path {source}")),
+                    "{issue:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn join_of_two_ignored_paths_reports_nothing() {
+        let mut interner = Interner::default();
+        let config = config_ignoring_sink_files(
+            r#"{"UriRequestHeader -> HtmlTag":["reviewed.hack"]}"#,
+            &mut interner,
+        );
+        let (graph, sources) = ignore_test_graph(
+            &mut interner,
+            &[
+                ("first", SourceType::UriRequestHeader, "reviewed.hack"),
+                ("second", SourceType::UriRequestHeader, "reviewed.hack"),
+            ],
+            2,
+            &[("html", SinkType::HtmlTag)],
+        );
+        assert_union_of_all_paths(&sources, &graph, &config, &interner, 0);
+    }
+
+    #[test]
+    fn ignored_sink_file_before_a_taint_that_an_edge_removes_and_adds_again() {
+        // source -> step (file) -> removes Sql -> join -> adds Sql -> again -> sql
+        for (file, expected) in [("reviewed.hack", 0), ("clean.hack", 1)] {
+            let mut interner = Interner::default();
+            let config = config_ignoring_sink_files(
+                r#"{"UriRequestHeader -> Sql":["reviewed.hack"]}"#,
+                &mut interner,
+            );
+            let pos = position(&mut interner);
+            let step_pos = in_file(&mut interner, file);
+            let mut graph = DataFlowGraph::new(GraphKind::WholeProgram(WholeProgramKind::Taint));
+            let source = add_source(
+                &mut graph,
+                "source",
+                vec![SourceType::UriRequestHeader],
+                pos,
+            );
+            let step = vertex(&mut graph, DataFlowNodeId::String("step".into()), step_pos);
+            let join = vertex(&mut graph, DataFlowNodeId::String("join".into()), pos);
+            let again = vertex(&mut graph, DataFlowNodeId::String("again".into()), pos);
+            let sql = add_sink(&mut graph, "sql", SinkType::Sql, pos);
+            graph.add_path(&source.id, &step, PathKind::Default, vec![], vec![]);
+            graph.add_path(&step, &join, PathKind::Default, vec![], vec![SinkType::Sql]);
+            graph.add_path(
+                &join,
+                &again,
+                PathKind::Default,
+                vec![SinkType::Sql],
+                vec![],
+            );
+            graph.add_path(&again, &sql, PathKind::Default, vec![], vec![]);
+            assert_union_of_all_paths(&[source], &graph, &config, &interner, expected);
+        }
+    }
+
+    #[test]
+    fn ignored_sink_file_before_a_source_transform() {
+        // A path through the file is ignored for the kind that the source becomes.
+        let mut interner = Interner::default();
+        let config = config_ignoring_sink_files(
+            r#"{"NonUriRequestHeader -> HtmlTag":["reviewed.hack"]}"#,
+            &mut interner,
+        );
+        let pos = position(&mut interner);
+        let mut graph = DataFlowGraph::new(GraphKind::WholeProgram(WholeProgramKind::Taint));
+        let join = vertex(&mut graph, DataFlowNodeId::String("join".into()), pos);
+        let html = add_sink(&mut graph, "html", SinkType::HtmlTag, pos);
+        graph.add_path(&join, &html, PathKind::Default, vec![], vec![]);
+        let mut sources = vec![];
+        for (name, file) in [
+            ("through-reviewed", "reviewed.hack"),
+            ("clean", "clean.hack"),
+        ] {
+            let step_pos = in_file(&mut interner, file);
+            let source = add_source(&mut graph, name, vec![SourceType::UriRequestHeader], pos);
+            let step = vertex(
+                &mut graph,
+                DataFlowNodeId::String(format!("{name}-1")),
+                step_pos,
+            );
+            graph.add_path(&source.id, &step, PathKind::Default, vec![], vec![]);
+            graph.add_path_with_source_transforms(
+                &step,
+                &join,
+                PathKind::Default,
+                vec![],
+                vec![],
+                vec![(
+                    SourceType::UriRequestHeader,
+                    SourceType::NonUriRequestHeader,
+                )],
+            );
+            sources.push(source);
+        }
+        for issues in assert_union_of_all_paths(&sources, &graph, &config, &interner, 1) {
+            assert!(
+                issues[0].description.contains(" using path clean ("),
+                "{issues:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ignored_sink_file_of_the_sink_itself() {
+        let mut interner = Interner::default();
+        let config = config_ignoring_sink_files(
+            r#"{"UriRequestHeader -> HtmlTag":["reviewed.hack"]}"#,
+            &mut interner,
+        );
+        let pos = position(&mut interner);
+        let reviewed = in_file(&mut interner, "reviewed.hack");
+        let mut graph = DataFlowGraph::new(GraphKind::WholeProgram(WholeProgramKind::Taint));
+        let source = add_source(
+            &mut graph,
+            "source",
+            vec![SourceType::UriRequestHeader],
+            pos,
+        );
+        let in_reviewed = add_sink(&mut graph, "in-reviewed", SinkType::HtmlTag, reviewed);
+        let elsewhere = add_sink(&mut graph, "elsewhere", SinkType::HtmlTag, pos);
+        graph.add_path(&source.id, &in_reviewed, PathKind::Default, vec![], vec![]);
+        graph.add_path(&source.id, &elsewhere, PathKind::Default, vec![], vec![]);
+        for issues in assert_union_of_all_paths(&[source], &graph, &config, &interner, 1) {
+            assert!(
+                issues[0].description.ends_with("elsewhere (test.hack:1:1)"),
+                "{issues:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ignored_sink_file_of_the_source_itself() {
+        let mut interner = Interner::default();
+        let config = config_ignoring_sink_files(
+            r#"{"UriRequestHeader -> HtmlTag":["reviewed.hack"]}"#,
+            &mut interner,
+        );
+        let pos = position(&mut interner);
+        let reviewed = in_file(&mut interner, "reviewed.hack");
+        let mut graph = DataFlowGraph::new(GraphKind::WholeProgram(WholeProgramKind::Taint));
+        let join = vertex(&mut graph, DataFlowNodeId::String("join".into()), pos);
+        let html = add_sink(&mut graph, "html", SinkType::HtmlTag, pos);
+        graph.add_path(&join, &html, PathKind::Default, vec![], vec![]);
+        let mut sources = vec![];
+        for (name, source_pos) in [("in-reviewed", reviewed), ("clean", pos)] {
+            let source = add_source(
+                &mut graph,
+                name,
+                vec![SourceType::UriRequestHeader],
+                source_pos,
+            );
+            graph.add_path(&source.id, &join, PathKind::Default, vec![], vec![]);
+            sources.push(source);
+        }
+        for issues in assert_union_of_all_paths(&sources, &graph, &config, &interner, 1) {
+            assert!(
+                issues[0].description.contains(" using path clean ("),
+                "{issues:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ignored_sink_file_for_one_of_two_source_kinds() {
+        let mut interner = Interner::default();
+        let config = config_ignoring_sink_files(
+            r#"{"UriRequestHeader -> HtmlTag":["reviewed.hack"]}"#,
+            &mut interner,
+        );
+        let pos = position(&mut interner);
+        let reviewed = in_file(&mut interner, "reviewed.hack");
+        let mut graph = DataFlowGraph::new(GraphKind::WholeProgram(WholeProgramKind::Taint));
+        let join = vertex(&mut graph, DataFlowNodeId::String("join".into()), pos);
+        let html = add_sink(&mut graph, "html", SinkType::HtmlTag, pos);
+        graph.add_path(&join, &html, PathKind::Default, vec![], vec![]);
+        let both = add_source(
+            &mut graph,
+            "both-kinds",
+            vec![
+                SourceType::UriRequestHeader,
+                SourceType::NonUriRequestHeader,
+            ],
+            pos,
+        );
+        let step = vertex(&mut graph, DataFlowNodeId::String("step".into()), reviewed);
+        graph.add_path(&both.id, &step, PathKind::Default, vec![], vec![]);
+        graph.add_path(&step, &join, PathKind::Default, vec![], vec![]);
+        let clean = add_source(&mut graph, "clean", vec![SourceType::UriRequestHeader], pos);
+        graph.add_path(&clean.id, &join, PathKind::Default, vec![], vec![]);
+        // a URL query string from "clean", a server request from "both-kinds"
+        assert_union_of_all_paths(&[both, clean], &graph, &config, &interner, 2);
+    }
+
+    #[test]
+    fn ignored_sink_files_with_64_65_and_130_pairs() {
+        let sources = [
+            "NonUriRequestHeader",
+            "RawUserData",
+            "SystemSecret",
+            "UriRequestHeader",
+            "UserData",
+            "UserEmail",
+            "UserPII",
+            "UserPassword",
+        ];
+        let sinks = [
+            "Cookie",
+            "Css",
+            "CurlHeader",
+            "CurlUri",
+            "FileSystem",
+            "HtmlActiveResourceUri",
+            "HtmlAttribute",
+            "HtmlAttributeUri",
+            "HtmlMediaUri",
+            "HtmlTag",
+            "JavaScript",
+            "Logging",
+            "Output",
+            "RedirectUri",
+            "ResponseHeader",
+            "Shell",
+            "Sql",
+            "UnauthorizedDataFetchKey",
+            "Unserialize",
+        ];
+        let target = "UserPassword -> Logging";
+        for count in [64, 65, 130] {
+            // The pairs before `target` in sort order, then `target`: its bit is the last.
+            let mut pairs: Vec<String> = sources
+                .iter()
+                .flat_map(|source| sinks.iter().map(move |sink| format!("{source} -> {sink}")))
+                .filter(|pair| pair != target)
+                .take(count - 1)
+                .map(|pair| format!(r#""{pair}":["other.hack"]"#))
+                .collect();
+            pairs.push(format!(r#""{target}":["reviewed.hack"]"#));
+            let mut interner = Interner::default();
+            let config =
+                config_ignoring_sink_files(&format!("{{{}}}", pairs.join(",")), &mut interner);
+            let pos = position(&mut interner);
+            let mut graph = DataFlowGraph::new(GraphKind::WholeProgram(WholeProgramKind::Taint));
+            let join = vertex(&mut graph, DataFlowNodeId::String("join".into()), pos);
+            let log = add_sink(&mut graph, "log", SinkType::Logging, pos);
+            graph.add_path(&join, &log, PathKind::Default, vec![], vec![]);
+            let mut tainted = vec![];
+            for (name, file) in [
+                ("through-reviewed", "reviewed.hack"),
+                ("clean", "clean.hack"),
+            ] {
+                let step_pos = in_file(&mut interner, file);
+                let source = add_source(&mut graph, name, vec![SourceType::UserPassword], pos);
+                let step = vertex(
+                    &mut graph,
+                    DataFlowNodeId::String(format!("{name}-1")),
+                    step_pos,
+                );
+                graph.add_path(&source.id, &step, PathKind::Default, vec![], vec![]);
+                graph.add_path(&step, &join, PathKind::Default, vec![], vec![]);
+                tainted.push(source);
+            }
+            for issues in assert_union_of_all_paths(&tainted, &graph, &config, &interner, 1) {
+                assert!(
+                    issues[0].description.contains(" using path clean ("),
+                    "{count}: {issues:?}"
+                );
+            }
+            let through_reviewed = &tainted[..1];
+            assert_union_of_all_paths(through_reviewed, &graph, &config, &interner, 0);
+        }
+    }
+
+    #[test]
+    fn ignored_pair_bits_of_a_lost_sink_kind_are_dropped_unless_an_edge_can_add_it() {
+        for addable in [false, true] {
+            let mut interner = Interner::default();
+            let config = config_ignoring_sink_files(
+                r#"{"UriRequestHeader -> Sql":["reviewed.hack"]}"#,
+                &mut interner,
+            );
+            let pos = position(&mut interner);
+            let mut graph = DataFlowGraph::new(GraphKind::WholeProgram(WholeProgramKind::Taint));
+            let a = vertex(&mut graph, DataFlowNodeId::String("a".into()), pos);
+            let b = vertex(&mut graph, DataFlowNodeId::String("b".into()), pos);
+            let added = if addable { vec![SinkType::Sql] } else { vec![] };
+            graph.add_path(&a, &b, PathKind::Default, added, vec![]);
+            let pairs = IgnoredSinkPairs::new(&config, &graph).unwrap();
+            let state = |bits: Option<Vec<u64>>, sinks: Vec<SinkType>| {
+                let mut node = TaintedNode::from(graph.vertices.get(&a).unwrap());
+                node.taint_sinks = sinks;
+                node.taint_sources = vec![SourceType::UriRequestHeader];
+                node.ignored_sink_pairs = bits.map(Arc::new);
+                pairs.keep_relevant(&mut node);
+                node.get_unique_source_id(&interner)
+            };
+            let carried = vec![SinkType::Sql, SinkType::HtmlTag];
+            assert_ne!(state(Some(vec![1]), carried.clone()), state(None, carried));
+            let lost = vec![SinkType::HtmlTag];
+            assert_eq!(
+                state(Some(vec![1]), lost.clone()) == state(None, lost),
+                !addable,
+                "addable: {addable}"
+            );
+        }
+    }
+
+    #[test]
+    fn visit_keys_of_ignored_pairs_are_unchanged_without_bits_and_ignore_zero_words() {
+        let mut interner = Interner::default();
+        let pos = position(&mut interner);
+        let mut graph = DataFlowGraph::new(GraphKind::WholeProgram(WholeProgramKind::Taint));
+        let a = vertex(&mut graph, DataFlowNodeId::String("a".into()), pos);
+        let node = TaintedNode::from(graph.vertices.get(&a).unwrap());
+        assert!(!node.get_unique_source_id(&interner).contains("|ignored:"));
+        assert_eq!(trimmed(vec![1, 0, 0]), Some(vec![1]));
+        assert_eq!(trimmed(vec![0, 0]), None);
+        assert_eq!(trimmed(vec![0, 2]), Some(vec![0, 2]));
     }
 
     #[test]
