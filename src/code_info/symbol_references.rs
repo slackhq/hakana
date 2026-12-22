@@ -677,5 +677,70 @@ impl SymbolReferences {
             .retain(|symbol, _| !is_invalid(symbol));
         self.non_production_call_usage
             .retain(|symbol, _| !is_invalid(symbol));
+
+        // A reference from a member is also recorded as a reference from its classlike
+        // (see `add_class_member_reference_to_symbol`). When the classlike is analyzed
+        // again but some of its members are not, the classlike must keep the references
+        // of those members, as a full analysis records them.
+        let mut kept = vec![];
+        for (member, references) in self
+            .symbol_references_to_symbols
+            .iter()
+            .chain(&self.symbol_references_to_symbols_in_signature)
+        {
+            if !member.1.is_empty()
+                && invalid_symbols_and_members.contains(&(member.0, StrId::EMPTY))
+            {
+                kept.extend(
+                    references
+                        .iter()
+                        .filter(|reference| reference.0 != member.0)
+                        .map(|reference| (member.0, reference.0)),
+                );
+            }
+        }
+        for (classlike, symbol) in kept {
+            self.add_symbol_reference_to_symbol(classlike, symbol, false);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classlike_keeps_references_of_members_that_are_not_reanalyzed() {
+        let (class, changed_method, kept_method) = (StrId(100), StrId(101), StrId(102));
+        let (changed, callee, other_class) = (StrId(103), StrId(104), StrId(105));
+        let mut references = SymbolReferences::new();
+        references.add_class_member_reference_to_symbol((class, changed_method), changed, false);
+        references.add_class_member_reference_to_symbol((class, kept_method), callee, false);
+        references.add_class_member_reference_to_class_member(
+            (class, kept_method),
+            (other_class, StrId(106)),
+            false,
+        );
+        references.add_class_member_reference_to_class_member(
+            (class, kept_method),
+            (class, changed_method),
+            false,
+        );
+
+        // `changed` changed: the classlike and its changed method are analyzed again.
+        references.remove_references_from_invalid_symbols(
+            &FxHashSet::from_iter([(class, StrId::EMPTY), (class, changed_method)]),
+            &FxHashSet::default(),
+        );
+
+        assert_eq!(
+            references.symbol_references_to_symbols[&(class, StrId::EMPTY)],
+            FxHashSet::from_iter([(callee, StrId::EMPTY), (other_class, StrId::EMPTY)])
+        );
+        assert!(
+            !references
+                .symbol_references_to_symbols
+                .contains_key(&(class, changed_method))
+        );
     }
 }

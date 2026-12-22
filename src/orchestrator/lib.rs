@@ -156,6 +156,13 @@ pub fn scan_and_analyze_with_progress<F: FnOnce()>(
 
     info!("Scanning files");
 
+    // One run at a time reads and writes the cache. The lock is released when this
+    // function returns.
+    let cache_lock = cache_dir.and_then(|cache_dir| cache::lock(cache_dir));
+    let cache_dir = cache_dir
+        .filter(|_| cache_lock.is_some())
+        .filter(|cache_dir| cache::start_update(cache_dir));
+
     let ScanFilesResult {
         mut codebase,
         mut interner,
@@ -360,7 +367,24 @@ pub fn scan_and_analyze_with_progress<F: FnOnce()>(
 
     analysis_result.time_in_analysis = pure_file_analysis_time;
 
-    cache_analysis_data(cache_dir, &analysis_result)?;
+    // The cache is marked complete only after all of it is written. A file that changed
+    // during the analysis was not analyzed, but the manifest has the hash that the scan
+    // saw, so the cache stays incomplete for it too. A failed write only costs the next
+    // run its cache: this run's result stands.
+    if let Some(cache_dir) = cache_dir {
+        let written = cache_analysis_data(Some(cache_dir), &analysis_result).and_then(|()| {
+            if analysis_result.changed_during_analysis_files.is_empty() {
+                cache::finish_update(cache_dir)
+            } else {
+                Ok(())
+            }
+        });
+        if let Err(error) = written {
+            eprintln!(
+                "Cannot write the cache in {cache_dir} ({error}), so the next run does not use it"
+            );
+        }
+    }
 
     let mut scan_data = Arc::try_unwrap(arc_scan_data).unwrap();
 
@@ -567,6 +591,14 @@ fn get_analysis_ready(
 ) -> (Arc<Mutex<AnalysisResult>>, Arc<SuccessfulScanData>) {
     let mut analysis_result = AnalysisResult::new(config.graph_kind, symbol_references);
 
+    // Kept issues count as if they were emitted again: `find_unused_definitions` skips
+    // its checks when the counts have a NonExistentClass or NonExistentFunction issue.
+    for issue in existing_issues.values().flatten() {
+        *analysis_result
+            .issue_counts
+            .entry(issue.kind.clone())
+            .or_insert(0) += 1;
+    }
     analysis_result.emitted_issues = existing_issues;
     analysis_result.definition_locations = definition_locations;
 

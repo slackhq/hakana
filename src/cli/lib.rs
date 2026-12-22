@@ -213,7 +213,7 @@ pub async fn init(
 
     let cache_dir = format!("{}/.hakana_cache", root_dir);
 
-    if !Path::new(&cache_dir).is_dir() && fs::create_dir(&cache_dir).is_err() {
+    if fs::create_dir_all(&cache_dir).is_err() {
         panic!("could not create aast cache directory");
     }
 
