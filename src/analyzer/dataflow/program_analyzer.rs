@@ -8,6 +8,7 @@ use log::{Level, info, log_enabled};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use rustc_hash::FxHashSet;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -127,7 +128,7 @@ fn find_paths_to_sinks(
             before
         );
     }
-    let mut seen_sources = FxHashSet::default();
+    let mut seen_sources = VisitedSet::new();
     let uri_prefix_functions =
         hakana_code_info::data_flow::uri_prefix::resolve(&graph.uri_prefix_returns);
 
@@ -182,7 +183,7 @@ fn find_paths_to_sinks(
                     // Bound speculative expansion to a batch rather than buffering
                     // the entire next frontier. The visited set is read-only while
                     // workers run, then updated in original source/edge order.
-                    for batch in sources.chunks(1024) {
+                    for batch in sources.chunks(FRONTIER_BATCH_PER_WORKER * executor.workers()) {
                         let expansions = executor.expand(batch, |source| {
                             let mut expansion = Expansion::default();
                             expansion.source_count = expand_source(
@@ -197,26 +198,38 @@ fn find_paths_to_sinks(
                                 &mut expansion.issues,
                                 &mut expansion.report_states,
                                 &mut |id, destination| {
-                                    if !seen_sources.contains(&id) {
-                                        expansion.destinations.push((id, Arc::new(destination)));
+                                    let shard = VisitedSet::shard_of(&id);
+                                    if !seen_sources.contains(shard, &id) {
+                                        expansion.destinations.push((
+                                            shard,
+                                            id,
+                                            Arc::new(destination),
+                                        ));
                                     }
                                 },
                             );
                             expansion
                         });
+                        let mut keys = Vec::new();
+                        let mut destinations = Vec::new();
                         for expansion in expansions {
                             actual_source_count += expansion.source_count;
                             new_issues.extend(expansion.issues);
                             report_states.extend(expansion.report_states);
-                            for (id, destination) in expansion.destinations {
-                                if seen_sources.insert(id) {
-                                    if let Some(pos) = &destination.pos {
-                                        *file_nodes
-                                            .entry((pos.file_path, pos.start_line))
-                                            .or_insert(0) += 1;
-                                    }
-                                    new_sources.push(destination);
+                            for (shard, id, destination) in expansion.destinations {
+                                keys.push((shard, id));
+                                destinations.push(destination);
+                            }
+                        }
+                        let is_new = executor.insert_visited(&mut seen_sources, keys);
+                        for (destination, is_new) in destinations.into_iter().zip(is_new) {
+                            if is_new {
+                                if let Some(pos) = &destination.pos {
+                                    *file_nodes
+                                        .entry((pos.file_path, pos.start_line))
+                                        .or_insert(0) += 1;
                                 }
+                                new_sources.push(destination);
                             }
                         }
                     }
@@ -247,6 +260,13 @@ fn find_paths_to_sinks(
                     }
                 }
 
+                #[cfg(test)]
+                FRONTIER_LOG.with(|log| {
+                    if let Some(log) = log.borrow_mut().as_mut() {
+                        log.push(new_sources.clone());
+                    }
+                });
+
                 sources = new_sources;
             } else {
                 break;
@@ -257,7 +277,30 @@ fn find_paths_to_sinks(
     if ignored_pairs.is_some() {
         dedupe_reports(new_issues, first_issue, report_states);
     }
+
+    // Freeing the visited set and the last frontier (and through it each node
+    // on a path to it) takes seconds on one core for a large program. Free them
+    // on another thread, so that the caller can report the issues meanwhile.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let visited = (sources, seen_sources, sink_reachable);
+        // If no thread can start, the closure is dropped here, and the data with it.
+        let _ = std::thread::Builder::new().spawn(move || drop(visited));
+    }
 }
+
+#[cfg(test)]
+thread_local! {
+    /// Tests only: when set, the new frontier of each traversal step, in order.
+    static FRONTIER_LOG: std::cell::RefCell<Option<Vec<Vec<Arc<TaintedNode>>>>> =
+        std::cell::RefCell::new(None);
+}
+
+/// Frontier nodes in each parallel batch, for each worker. A batch ends when its
+/// slowest node is expanded, and a few nodes take hundreds of times longer than
+/// the others: with too few nodes for each worker, the other workers wait for
+/// them. The result does not depend on the batch size.
+const FRONTIER_BATCH_PER_WORKER: usize = 1024;
 
 /// A private pool respects --threads without changing Rayon's process-wide pool.
 /// WebAssembly and --threads 1 merge destinations synchronously as they expand.
@@ -315,11 +358,81 @@ impl FrontierExecutor {
         }
         sources.iter().map(expand).collect()
     }
+
+    /// Adds the keys to the visited set in their order, and says for each one whether it
+    /// was new. Each shard takes its own keys on a thread, in their order.
+    fn insert_visited(&self, visited: &mut VisitedSet, keys: Vec<(usize, String)>) -> Vec<bool> {
+        let mut is_new = vec![false; keys.len()];
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(pool) = &self.pool {
+            let mut by_shard = (0..VisitedSet::SHARDS)
+                .map(|_| Vec::new())
+                .collect::<Vec<_>>();
+            for (index, (shard, key)) in keys.into_iter().enumerate() {
+                by_shard[shard].push((index, key));
+            }
+            let accepted: Vec<Vec<usize>> = pool.install(|| {
+                visited
+                    .shards
+                    .par_iter_mut()
+                    .zip(by_shard)
+                    .map(|(set, keys)| {
+                        keys.into_iter()
+                            .filter_map(|(index, key)| set.insert(key).then_some(index))
+                            .collect::<Vec<_>>()
+                    })
+                    .collect()
+            });
+            for index in accepted.into_iter().flatten() {
+                is_new[index] = true;
+            }
+            return is_new;
+        }
+        for (index, (shard, key)) in keys.into_iter().enumerate() {
+            is_new[index] = visited.shards[shard].insert(key);
+        }
+        is_new
+    }
+}
+
+/// The states that the forward traversal has seen, by `get_unique_source_id`. The set is
+/// split by a hash of the key, so that the keys of a batch can go in on several threads.
+/// Whether a key is new depends only on the earlier keys of its own shard, so the result
+/// is the same as with one set, when each shard takes its keys in frontier order.
+struct VisitedSet {
+    shards: Vec<FxHashSet<String>>,
+}
+
+impl VisitedSet {
+    const SHARDS: usize = 64;
+
+    fn new() -> Self {
+        Self {
+            shards: (0..Self::SHARDS).map(|_| FxHashSet::default()).collect(),
+        }
+    }
+
+    fn shard_of(key: &str) -> usize {
+        let mut hasher = rustc_hash::FxHasher::default();
+        key.hash(&mut hasher);
+        // Bits that the sets themselves do not use: they take their bucket from the
+        // lowest bits of the same hash, and their control bytes from the highest.
+        ((hasher.finish() >> 32) as usize) % Self::SHARDS
+    }
+
+    fn contains(&self, shard: usize, key: &str) -> bool {
+        self.shards[shard].contains(key)
+    }
+
+    fn insert(&mut self, key: String) -> bool {
+        let shard = Self::shard_of(&key);
+        self.shards[shard].insert(key)
+    }
 }
 
 #[derive(Default)]
 struct Expansion {
-    destinations: Vec<(String, Arc<TaintedNode>)>,
+    destinations: Vec<(usize, String, Arc<TaintedNode>)>,
     issues: Vec<Issue>,
     report_states: Vec<String>,
     source_count: usize,
@@ -1595,9 +1708,11 @@ mod security_search_tests {
             },
         });
         let mut sources = vec![];
-        // Cross several bounded parallel batches; equivalent origins must merge
-        // globally, but every direct source-to-sink witness must still report.
-        for i in 0..2050 {
+        // Cross several bounded parallel batches with each worker count of
+        // `check_worker_equivalence`; equivalent origins must merge globally, but
+        // every direct source-to-sink witness must still report.
+        let count = 2 * 4 * FRONTIER_BATCH_PER_WORKER + 2;
+        for i in 0..count {
             let node = DataFlowNode {
                 id: DataFlowNodeId::String(format!("request-{i}")),
                 kind: DataFlowNodeKind::TaintSource {
@@ -1616,7 +1731,7 @@ mod security_search_tests {
         let mut config = Config::new("project".into(), FxHashSet::default());
         config.security_config.max_depth = 2;
         let issues = check_worker_equivalence(sources.clone(), &graph, &config, &interner, true);
-        assert_eq!(issues.len(), 2050);
+        assert_eq!(issues.len(), count);
         assert!(
             issues
                 .iter()
@@ -1625,7 +1740,7 @@ mod security_search_tests {
 
         config.security_config.max_depth = 10;
         let issues = check_worker_equivalence(sources, &graph, &config, &interner, true);
-        assert_eq!(issues.len(), 2051);
+        assert_eq!(issues.len(), count + 1);
         assert!(issues.last().unwrap().description.contains("request-0"));
     }
 
@@ -2385,5 +2500,409 @@ mod security_search_tests {
             issues[0].kind,
             IssueKind::TaintedData(Box::new(SinkType::Sql))
         );
+    }
+
+    // The traversal before parallel batches, kept as a reference for the test below: one
+    // visited set, filled one node at a time in frontier order. Returns the issues and the
+    // new frontier of each step.
+    fn reference_traversal(
+        mut sources: Vec<Arc<TaintedNode>>,
+        graph: &DataFlowGraph,
+        config: &Config,
+        interner: &Interner,
+    ) -> (Vec<Issue>, Vec<Vec<Arc<TaintedNode>>>) {
+        let ignored_pairs = IgnoredSinkPairs::new(config, graph);
+        if let Some(ignored_pairs) = &ignored_pairs {
+            sources = sources
+                .into_iter()
+                .map(|source| ignored_pairs.with_source_file(source, interner))
+                .collect();
+        }
+        let reachable = nodes_reaching_sinks(graph);
+        sources.retain(|source| reachable.contains(&reachability_id(&source.id)));
+        let uri_prefix_functions =
+            hakana_code_info::data_flow::uri_prefix::resolve(&graph.uri_prefix_returns);
+        let mut visited = FxHashSet::default();
+        for source in &sources {
+            visited.insert(source.get_unique_source_id(interner));
+        }
+        let mut issues = vec![];
+        let mut report_states = vec![];
+        let mut frontiers = vec![];
+        for _ in 0..config.security_config.max_depth {
+            if sources.is_empty() {
+                break;
+            }
+            let mut next = vec![];
+            for source in sources {
+                expand_source(
+                    source,
+                    graph,
+                    config,
+                    &uri_prefix_functions,
+                    Some(&reachable),
+                    ignored_pairs.as_ref(),
+                    true,
+                    interner,
+                    &mut issues,
+                    &mut report_states,
+                    &mut |id, destination| {
+                        if visited.insert(id) {
+                            next.push(Arc::new(destination));
+                        }
+                    },
+                );
+            }
+            frontiers.push(next.clone());
+            sources = next;
+        }
+        if ignored_pairs.is_some() {
+            dedupe_reports(&mut issues, 0, report_states);
+        }
+        (issues, frontiers)
+    }
+
+    fn logged_traversal(
+        sources: Vec<Arc<TaintedNode>>,
+        graph: &DataFlowGraph,
+        config: &Config,
+        interner: &Interner,
+        threads: u8,
+    ) -> (Vec<Issue>, Vec<Vec<Arc<TaintedNode>>>) {
+        FRONTIER_LOG.with(|log| *log.borrow_mut() = Some(vec![]));
+        let mut issues = vec![];
+        find_paths_to_sinks(
+            sources,
+            graph,
+            config,
+            &mut issues,
+            true,
+            interner,
+            true,
+            threads,
+        );
+        let frontiers = FRONTIER_LOG.with(|log| log.borrow_mut().take()).unwrap();
+        (issues, frontiers)
+    }
+
+    /// The visit key and the trace of each node of each step.
+    fn keys_and_traces(
+        frontiers: &[Vec<Arc<TaintedNode>>],
+        interner: &Interner,
+    ) -> Vec<Vec<(String, String)>> {
+        frontiers
+            .iter()
+            .map(|frontier| {
+                frontier
+                    .iter()
+                    .map(|node| {
+                        (
+                            node.get_unique_source_id(interner),
+                            node.get_trace(interner, "project"),
+                        )
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn first_difference<T: PartialEq + std::fmt::Debug>(
+        expected: &[T],
+        actual: &[T],
+    ) -> Option<String> {
+        if let Some(index) = expected
+            .iter()
+            .zip(actual)
+            .position(|(expected, actual)| expected != actual)
+        {
+            return Some(format!(
+                "entry {index}:\nexpected {:?}\nfound    {:?}",
+                expected[index], actual[index]
+            ));
+        }
+        (expected.len() != actual.len()).then(|| {
+            format!(
+                "{} entries expected, {} found",
+                expected.len(),
+                actual.len()
+            )
+        })
+    }
+
+    /// Sources in a fixed order, with nodes that meet at the same key on both sides of the
+    /// batch borders: 1023/1024 (the pinned batch), 4095/4096 (4 workers) and 16383/16384
+    /// (16 workers). With `swap`, each pair arrives in the other order.
+    fn order_test_graph(swap: bool) -> (Interner, DataFlowGraph, Vec<Arc<TaintedNode>>) {
+        let mut interner = Interner::default();
+        let pos = position(&mut interner);
+        let mut graph = DataFlowGraph::new(GraphKind::WholeProgram(WholeProgramKind::Taint));
+        let sink = |graph: &mut DataFlowGraph, name: &str, types: Vec<SinkType>| {
+            let id = DataFlowNodeId::String(name.into());
+            graph.add_node(DataFlowNode {
+                id: id.clone(),
+                kind: DataFlowNodeKind::TaintSink { pos, types },
+            });
+            id
+        };
+        let html = sink(&mut graph, "html", vec![SinkType::HtmlTag]);
+        let sql = sink(&mut graph, "sql", vec![SinkType::Sql]);
+        let script = sink(&mut graph, "script", vec![SinkType::JavaScript]);
+        let filler_sink = sink(&mut graph, "filler-sink", vec![SinkType::HtmlTag]);
+        let chain_sink = sink(&mut graph, "chain-sink", vec![SinkType::HtmlTag]);
+
+        // A join of plain values, a join of one array field (and another field), a join at
+        // one call site (and another call site), and two encodings of one value.
+        let join = vertex(&mut graph, DataFlowNodeId::String("join".into()), pos);
+        graph.add_path(&join, &html, PathKind::Default, vec![], vec![]);
+        let fields = vertex(&mut graph, DataFlowNodeId::String("fields".into()), pos);
+        graph.add_path(
+            &fields,
+            &html,
+            PathKind::ArrayFetch(ArrayDataKind::ArrayValue, "f".into()),
+            vec![],
+            vec![],
+        );
+        let callee = FunctionLikeIdentifier::Function(interner.intern("callee".into()));
+        let call = |offset: u32| HPos {
+            start_offset: offset,
+            end_offset: offset + 1,
+            ..pos
+        };
+        let first_call =
+            DataFlowNode::get_for_method_argument(&callee, 0, Some(pos), Some(call(10)));
+        let second_call =
+            DataFlowNode::get_for_method_argument(&callee, 0, Some(pos), Some(call(20)));
+        let param = vertex(&mut graph, first_call.id.unspecialize().0, pos);
+        let body = vertex(&mut graph, DataFlowNodeId::String("body".into()), pos);
+        graph.add_path(&param, &body, PathKind::Default, vec![], vec![]);
+        graph.add_path(&body, &sql, PathKind::Default, vec![], vec![]);
+        let first_call_id = first_call.id.clone();
+        let second_call_id = second_call.id.clone();
+        graph.add_node(first_call);
+        graph.add_node(second_call);
+        let json = vertex(&mut graph, DataFlowNodeId::String("json".into()), pos);
+        graph.add_path(&json, &script, PathKind::Default, vec![], vec![]);
+
+        let field = |name: &str| PathKind::ArrayAssignment(ArrayDataKind::ArrayValue, name.into());
+        let html_safe_json =
+            PathKind::Encode(hakana_code_info::data_flow::path::ValueEncoding::HtmlSafeJson);
+        let header = SourceType::UriRequestHeader;
+        let pinned_border = 1024;
+        let border_4 = 4 * FRONTIER_BATCH_PER_WORKER;
+        let border_16 = 16 * FRONTIER_BATCH_PER_WORKER;
+        let count = border_16 + 64;
+        let mut slots: Vec<Option<(&str, SourceType, Option<(DataFlowNodeId, PathKind)>)>> =
+            vec![None; count];
+        let specials = [
+            (
+                pinned_border - 1,
+                "plain-a",
+                header.clone(),
+                Some((join.clone(), PathKind::Default)),
+            ),
+            (
+                pinned_border,
+                "plain-b",
+                header.clone(),
+                Some((join.clone(), PathKind::Default)),
+            ),
+            (
+                border_4 - 1,
+                "field-a",
+                header.clone(),
+                Some((fields.clone(), field("f"))),
+            ),
+            (
+                border_4,
+                "field-b",
+                header.clone(),
+                Some((fields.clone(), field("f"))),
+            ),
+            (
+                border_4 + 1,
+                "field-other",
+                header.clone(),
+                Some((fields.clone(), field("g"))),
+            ),
+            (
+                border_16 - 1,
+                "call-a",
+                header.clone(),
+                Some((first_call_id.clone(), PathKind::Default)),
+            ),
+            (
+                border_16,
+                "call-b",
+                header.clone(),
+                Some((first_call_id.clone(), PathKind::Default)),
+            ),
+            (
+                border_16 + 1,
+                "call-other",
+                header.clone(),
+                Some((second_call_id, PathKind::Default)),
+            ),
+            (
+                border_16 + 2,
+                "kind-pii",
+                SourceType::UserPII,
+                Some((join.clone(), PathKind::Default)),
+            ),
+            (
+                border_16 + 3,
+                "kind-header",
+                SourceType::NonUriRequestHeader,
+                Some((join.clone(), PathKind::Default)),
+            ),
+            (
+                border_16 + 4,
+                "json-encoded",
+                header.clone(),
+                Some((json.clone(), html_safe_json)),
+            ),
+            (
+                border_16 + 5,
+                "json-plain",
+                header.clone(),
+                Some((json.clone(), PathKind::Default)),
+            ),
+            (border_16 + 6, "chain30", header.clone(), None),
+            (border_16 + 7, "chain31", header.clone(), None),
+        ];
+        for (index, name, kind, edge) in specials {
+            slots[index] = Some((name, kind, edge));
+        }
+        if swap {
+            for border in [pinned_border, border_4, border_16] {
+                slots.swap(border - 1, border);
+            }
+        }
+
+        let mut sources = vec![];
+        for (index, slot) in slots.into_iter().enumerate() {
+            let (name, kind, edge) = match slot {
+                Some((name, kind, edge)) => (name.to_string(), kind, edge),
+                None => (
+                    format!("filler-{index}"),
+                    SourceType::UriRequestHeader,
+                    Some((filler_sink.clone(), PathKind::Default)),
+                ),
+            };
+            let node = DataFlowNode {
+                id: DataFlowNodeId::String(name.clone()),
+                kind: DataFlowNodeKind::TaintSource {
+                    pos: Some(pos),
+                    types: vec![kind],
+                },
+            };
+            match edge {
+                Some((to, path)) => graph.add_path(&node.id, &to, path, vec![], vec![]),
+                None => {
+                    // A chain of `length` edges to a sink: found only at max depth >= length.
+                    let length: usize = name["chain".len()..].parse().unwrap();
+                    let mut previous = node.id.clone();
+                    for step in 1..length {
+                        let next = vertex(
+                            &mut graph,
+                            DataFlowNodeId::String(format!("c{length}-{step}")),
+                            pos,
+                        );
+                        graph.add_path(&previous, &next, PathKind::Default, vec![], vec![]);
+                        previous = next;
+                    }
+                    graph.add_path(&previous, &chain_sink, PathKind::Default, vec![], vec![]);
+                }
+            }
+            sources.push(Arc::new(TaintedNode::from(&node)));
+            graph.add_node(node);
+        }
+        (interner, graph, sources)
+    }
+
+    /// The test graph does what it is for: the first arrival wins each equal-key join,
+    /// other keys stay apart, and the long chain is found only at the larger depth.
+    fn check_reference(
+        frontiers: &[Vec<Arc<TaintedNode>>],
+        issues: &[Issue],
+        interner: &Interner,
+        swap: bool,
+        max_depth: u8,
+    ) {
+        let first_step: Vec<String> = frontiers[0]
+            .iter()
+            .map(|node| node.get_trace(interner, "project"))
+            .collect();
+        let count = |label: &str| {
+            let prefix = format!("{label} (");
+            first_step
+                .iter()
+                .filter(|trace| trace.starts_with(&prefix))
+                .count()
+        };
+        let (first, second) = if swap { ("b", "a") } else { ("a", "b") };
+        for pair in ["plain", "field", "call"] {
+            assert_eq!(
+                (
+                    count(&format!("{pair}-{first}")),
+                    count(&format!("{pair}-{second}"))
+                ),
+                (1, 0),
+                "{pair}: the first arrival must win: {first_step:?}"
+            );
+        }
+        for label in [
+            "field-other",
+            "call-other",
+            "kind-pii",
+            "kind-header",
+            "json-encoded",
+            "json-plain",
+        ] {
+            assert_eq!(count(label), 1, "{label}: {first_step:?}");
+        }
+        assert_eq!(frontiers.len(), usize::from(max_depth));
+        let found = |label: &str| {
+            let text = format!("{label} (");
+            issues.iter().any(|issue| issue.description.contains(&text))
+        };
+        assert!(found("chain30"));
+        assert_eq!(found("chain31"), max_depth >= 31);
+        assert!(found("call-other"));
+    }
+
+    #[test]
+    fn differential_parallel_traversal_matches_the_serial_reference() {
+        for swap in [false, true] {
+            let (interner, graph, sources) = order_test_graph(swap);
+            for max_depth in [30, 31] {
+                let mut config = Config::new("project".into(), FxHashSet::default());
+                config.security_config.max_depth = max_depth;
+                let (expected_issues, expected_frontiers) =
+                    reference_traversal(sources.clone(), &graph, &config, &interner);
+                check_reference(
+                    &expected_frontiers,
+                    &expected_issues,
+                    &interner,
+                    swap,
+                    max_depth,
+                );
+                let expected = keys_and_traces(&expected_frontiers, &interner);
+                for threads in [1, 4, 16] {
+                    let context = format!("swap {swap}, max depth {max_depth}, {threads} workers");
+                    let (issues, frontiers) =
+                        logged_traversal(sources.clone(), &graph, &config, &interner, threads);
+                    let actual = keys_and_traces(&frontiers, &interner);
+                    assert_eq!(actual.len(), expected.len(), "{context}: steps");
+                    for (step, (expected, actual)) in expected.iter().zip(&actual).enumerate() {
+                        if let Some(difference) = first_difference(expected, actual) {
+                            panic!("{context}, step {}: {difference}", step + 1);
+                        }
+                    }
+                    if let Some(difference) = first_difference(&expected_issues, &issues) {
+                        panic!("{context}, issues: {difference}");
+                    }
+                }
+            }
+        }
     }
 }
