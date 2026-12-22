@@ -183,7 +183,7 @@ fn find_paths_to_sinks(
                     // Bound speculative expansion to a batch rather than buffering
                     // the entire next frontier. The visited set is read-only while
                     // workers run, then updated in original source/edge order.
-                    for batch in sources.chunks(1024) {
+                    for batch in sources.chunks(FRONTIER_BATCH_PER_WORKER * executor.workers()) {
                         let expansions = executor.expand(batch, |source| {
                             let mut expansion = Expansion::default();
                             expansion.source_count = expand_source(
@@ -281,6 +281,12 @@ fn find_paths_to_sinks(
         let _ = std::thread::Builder::new().spawn(move || drop(visited));
     }
 }
+
+/// Frontier nodes in each parallel batch, for each worker. A batch ends when its
+/// slowest node is expanded, and a few nodes take hundreds of times longer than
+/// the others: with too few nodes for each worker, the other workers wait for
+/// them. The result does not depend on the batch size.
+const FRONTIER_BATCH_PER_WORKER: usize = 1024;
 
 /// A private pool respects --threads without changing Rayon's process-wide pool.
 /// WebAssembly and --threads 1 merge destinations synchronously as they expand.
@@ -1688,9 +1694,11 @@ mod security_search_tests {
             },
         });
         let mut sources = vec![];
-        // Cross several bounded parallel batches; equivalent origins must merge
-        // globally, but every direct source-to-sink witness must still report.
-        for i in 0..2050 {
+        // Cross several bounded parallel batches with each worker count of
+        // `check_worker_equivalence`; equivalent origins must merge globally, but
+        // every direct source-to-sink witness must still report.
+        let count = 2 * 4 * FRONTIER_BATCH_PER_WORKER + 2;
+        for i in 0..count {
             let node = DataFlowNode {
                 id: DataFlowNodeId::String(format!("request-{i}")),
                 kind: DataFlowNodeKind::TaintSource {
@@ -1709,7 +1717,7 @@ mod security_search_tests {
         let mut config = Config::new("project".into(), FxHashSet::default());
         config.security_config.max_depth = 2;
         let issues = check_worker_equivalence(sources.clone(), &graph, &config, &interner, true);
-        assert_eq!(issues.len(), 2050);
+        assert_eq!(issues.len(), count);
         assert!(
             issues
                 .iter()
@@ -1718,7 +1726,7 @@ mod security_search_tests {
 
         config.security_config.max_depth = 10;
         let issues = check_worker_equivalence(sources, &graph, &config, &interner, true);
-        assert_eq!(issues.len(), 2051);
+        assert_eq!(issues.len(), count + 1);
         assert!(issues.last().unwrap().description.contains("request-0"));
     }
 
