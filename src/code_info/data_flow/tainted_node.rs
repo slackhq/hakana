@@ -25,6 +25,11 @@ pub struct TaintedNode {
     pub previous: Option<Arc<TaintedNode>>,
     pub path_types: Vec<PathKind>,
     pub specialized_calls: FxHashMap<(FilePath, u32), FxHashSet<DataFlowNodeId>>,
+    /// The `security_analysis.ignore_sink_files` pairs whose files this path has passed, one
+    /// bit each, as the security search sets them; `None` when there are none. Part of the
+    /// visit key: a path that passed such a file and one that did not must not merge.
+    #[serde(default)]
+    pub ignored_sink_pairs: Option<Arc<Vec<u64>>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -141,6 +146,7 @@ impl TaintedNode {
                 previous: None,
                 path_types: Vec::new(),
                 specialized_calls: FxHashMap::default(),
+                ignored_sink_pairs: None,
                 taint_sources: vec![],
             },
             DataFlowNodeKind::TaintSource { pos, types, .. } => {
@@ -158,6 +164,7 @@ impl TaintedNode {
                     previous: None,
                     path_types: Vec::new(),
                     specialized_calls: FxHashMap::default(),
+                    ignored_sink_pairs: None,
                     taint_sources: types.clone(),
                 }
             }
@@ -172,6 +179,7 @@ impl TaintedNode {
                 previous: None,
                 path_types: Vec::new(),
                 specialized_calls: FxHashMap::default(),
+                ignored_sink_pairs: None,
             },
             DataFlowNodeKind::DataSource { pos, target_id, .. } => TaintedNode {
                 id: node.id.clone(),
@@ -181,6 +189,7 @@ impl TaintedNode {
                 previous: None,
                 path_types: Vec::new(),
                 specialized_calls: FxHashMap::default(),
+                ignored_sink_pairs: None,
                 taint_sources: vec![],
             },
             _ => {
@@ -254,6 +263,16 @@ impl TaintedNode {
             && !bindings.is_empty()
         {
             id.push_str(&format!("|receivers:{bindings:?}"));
+        }
+        if let Some(bits) = &self.ignored_sink_pairs {
+            id.push_str("|ignored:");
+            id.push_str(
+                &bits
+                    .iter()
+                    .map(|word| format!("{word:x}"))
+                    .collect::<Vec<_>>()
+                    .join("."),
+            );
         }
         id
     }
