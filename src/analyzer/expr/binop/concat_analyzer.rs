@@ -306,6 +306,7 @@ fn can_be_coerced_to_string(
                     appearance_depth: 0,
                     arg_offset: None,
                     equality_bound_classlike: None,
+                    equal_or_nullable: false,
                     pos: Some(statements_analyzer.get_hpos(expr.pos())),
                 });
             }

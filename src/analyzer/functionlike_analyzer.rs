@@ -1156,6 +1156,7 @@ impl<'a> FunctionLikeAnalyzer<'a> {
                                     appearance_depth: bound.appearance_depth,
                                     arg_offset: bound.arg_offset,
                                     equality_bound_classlike: bound.equality_bound_classlike,
+                                    equal_or_nullable: bound.equal_or_nullable,
                                     pos: bound.pos,
                                 })
                                 .collect::<Vec<_>>()

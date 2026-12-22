@@ -181,7 +181,15 @@ pub(crate) fn reconcile_lower_bounds_with_upper_bounds(
         })
         .cloned()
         .collect::<Vec<_>>();
-    let relevant_lower_bounds = get_relevant_bounds(&lower_bounds);
+    // A type that is fixed has to fit every other bound, at any depth.
+    let relevant_lower_bounds = if lower_bounds
+        .iter()
+        .any(|bound| bound.equality_bound_classlike.is_some())
+    {
+        lower_bounds.iter().collect()
+    } else {
+        get_relevant_bounds(&lower_bounds)
+    };
 
     let mut has_issue = false;
 
@@ -345,7 +353,7 @@ pub(crate) fn reconcile_lower_bounds_with_upper_bounds(
                                 lower_bound.bound_type.get_id(Some(interner)),
                                 equality_strings.join(", "),
                             ),
-                            pos,
+                            lower_bound.pos.unwrap_or(pos),
                             &None,
                         ),
                         statements_analyzer.get_config(),
