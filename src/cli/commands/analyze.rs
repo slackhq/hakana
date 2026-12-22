@@ -268,7 +268,10 @@ pub async fn handle(
 
     let mut config = config::Config::new(root_dir.to_string(), all_custom_issues);
     config.find_unused_expressions = true;
-    config.find_unused_definitions = true;
+    // A run with --filter or --ignore does not analyze every file, so it makes none of the
+    // whole-program checks of find_unused_definitions: unused definitions, unused
+    // parameters and return values, and ExclusiveEnumValueReused.
+    config.find_unused_definitions = hakana_orchestrator::analyzes_all_files(&filter, &ignored);
     config.ignore_mixed_issues = ignore_mixed_issues;
     config.ast_diff = do_ast_diff;
 
