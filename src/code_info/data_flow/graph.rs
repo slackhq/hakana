@@ -37,7 +37,6 @@ pub struct DataFlowGraph {
     pub mixed_source_counts: FxHashMap<DataFlowNodeId, FxHashSet<String>>,
     pub specializations: FxHashMap<DataFlowNodeId, FxHashSet<(FilePath, u32)>>,
     pub uri_prefix_returns: FxHashMap<FunctionLikeIdentifier, Option<super::uri_prefix::UriPrefix>>,
-    specialized_calls: FxHashMap<(FilePath, u32), FxHashSet<DataFlowNodeId>>,
 }
 
 impl DataFlowGraph {
@@ -52,7 +51,6 @@ impl DataFlowGraph {
             mixed_source_counts: FxHashMap::default(),
             specializations: FxHashMap::default(),
             uri_prefix_returns: FxHashMap::default(),
-            specialized_calls: FxHashMap::default(),
         }
     }
 
@@ -64,14 +62,9 @@ impl DataFlowGraph {
                 {
                     let (unspecialized_id, specialization_key) = node.id.unspecialize();
                     self.specializations
-                        .entry(unspecialized_id.clone())
+                        .entry(unspecialized_id)
                         .or_default()
                         .insert(specialization_key);
-
-                    self.specialized_calls
-                        .entry(specialization_key)
-                        .or_default()
-                        .insert(unspecialized_id.clone());
                 }
 
                 self.vertices.insert(node.id.clone(), node);
@@ -153,15 +146,7 @@ impl DataFlowGraph {
         }
 
         for (id, prefix) in graph.uri_prefix_returns {
-            self.uri_prefix_returns
-                .entry(id)
-                .and_modify(|existing| {
-                    *existing = existing
-                        .clone()
-                        .zip(prefix.clone())
-                        .map(|(left, right)| left.join(right));
-                })
-                .or_insert(prefix);
+            super::uri_prefix::add_return(&mut self.uri_prefix_returns, id, prefix);
         }
 
         if self.kind == GraphKind::FunctionBody {

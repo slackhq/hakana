@@ -56,6 +56,24 @@ pub fn has_fixed_authority(prefix: &str) -> bool {
         })
 }
 
+/// Adds what one return site of `function` proves. A function has a prefix only if each of its
+/// returns has one.
+pub fn add_return(
+    returns: &mut FxHashMap<FunctionLikeIdentifier, Option<UriPrefix>>,
+    function: FunctionLikeIdentifier,
+    prefix: Option<UriPrefix>,
+) {
+    returns
+        .entry(function)
+        .and_modify(|existing| {
+            *existing = existing
+                .clone()
+                .zip(prefix.clone())
+                .map(|(left, right)| left.join(right));
+        })
+        .or_insert(prefix);
+}
+
 pub fn resolve(
     returns: &FxHashMap<FunctionLikeIdentifier, Option<UriPrefix>>,
 ) -> FxHashSet<FunctionLikeIdentifier> {
