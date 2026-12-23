@@ -10,16 +10,17 @@
 use super::workers::Workers;
 use hakana_code_info::code_location::FilePath;
 use hakana_code_info::data_flow::node::{DataFlowNode, DataFlowNodeId, DataFlowNodeKind};
-use hakana_code_info::data_flow::path::DataFlowPath;
+use hakana_code_info::data_flow::path::{DataFlowPath, PathKind};
 use hakana_code_info::data_flow::program_graph::{GraphPart, ProgramGraph};
 use hakana_code_info::data_flow::stable_order::{id_key, path_key};
 use hakana_code_info::data_flow::uri_prefix::UriPrefix;
 use hakana_code_info::functionlike_identifier::FunctionLikeIdentifier;
+use hakana_code_info::taint::{SinkType, get_sinks_for_sources};
 use hakana_str::Interner;
 use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 use std::borrow::Cow;
 use std::hash::{Hash, Hasher};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 /// No node: an empty slot.
 const NONE: u32 = u32::MAX;
@@ -50,6 +51,8 @@ pub(super) struct SearchGraph<'g> {
     /// The files of the calls, by their names.
     call_files: Vec<FilePath>,
     blocks: Vec<Block<'g>>,
+    /// For each general node, whether it reaches a sink. `None` if the graph has all edges.
+    reaches_sink: Option<Vec<bool>>,
     /// The number of each id: the slot of an id is in the shard of its hash.
     ids: Vec<Ids<'g>>,
     pub uri_prefix_returns: &'g FxHashMap<FunctionLikeIdentifier, Option<UriPrefix>>,
@@ -108,6 +111,8 @@ struct Block<'g> {
     starts: Vec<u32>,
     /// The edges of a node have the order of the ids of their ends.
     edges: Vec<Edge<'g>>,
+    /// The sink kinds that an edge of the program can add to a path, also one that is not here.
+    added_sinks: FxHashSet<SinkType>,
 }
 
 /// An id, or the id without its call.
@@ -164,7 +169,13 @@ struct RawEdge<'g> {
 }
 
 impl<'g> SearchGraph<'g> {
-    pub fn new(program: &'g ProgramGraph, interner: &Interner, workers: &Workers) -> Self {
+    /// With `to_sinks`, the graph has only the edges to nodes that reach a sink.
+    pub fn new(
+        program: &'g ProgramGraph,
+        to_sinks: bool,
+        interner: &Interner,
+        workers: &Workers,
+    ) -> Self {
         // Two functions can declare one node in different ways. The last one counts, in the order
         // of the file names. (A stable sort: the functions of a file keep their order.)
         let mut parts: Vec<&GraphPart> = program.parts.iter().collect();
@@ -233,9 +244,12 @@ impl<'g> SearchGraph<'g> {
         let general: Vec<u32> = general.into_iter().map(AtomicU32::into_inner).collect();
         let (calls, edges): (Vec<_>, Vec<_>) = read.into_iter().unzip();
 
+        let reaches_sink = to_sinks
+            .then(|| nodes_reaching_sinks(&edges, &general, sinks.keys().copied(), workers));
         let blocks = workers.map(transpose(edges), |block, lists| {
             let id = |number: u32| id_of(number, &nodes, &ids);
-            Block::new(block, lists, count, id, interner)
+            let reaches_sink = reaches_sink.as_deref();
+            Block::new(block, lists, &general, reaches_sink, id, interner)
         });
         let mut graph = Self {
             nodes,
@@ -245,6 +259,7 @@ impl<'g> SearchGraph<'g> {
             calls: vec![],
             call_files,
             blocks,
+            reaches_sink,
             ids,
             uri_prefix_returns: &program.uri_prefix_returns,
         };
@@ -277,6 +292,10 @@ impl<'g> SearchGraph<'g> {
         self.sinks.get(&number).copied()
     }
 
+    pub fn general(&self, number: u32) -> u32 {
+        self.general[number as usize]
+    }
+
     /// The number of a node, or `None` if the program does not name it.
     pub fn number(&self, id: &DataFlowNodeId) -> Option<u32> {
         let hash = IdRef::Id(id).hash();
@@ -304,9 +323,18 @@ impl<'g> SearchGraph<'g> {
         !self.edges(id).is_empty()
     }
 
-    /// Each node with the edges from it.
-    pub fn all_edges(&self) -> impl Iterator<Item = (u32, &[Edge<'g>])> {
-        (0..self.general.len() as u32).map(|number| (number, self.edges_of(number)))
+    /// The sink kinds that an edge of the program can add to a path.
+    pub fn added_sinks(&self) -> impl Iterator<Item = &SinkType> {
+        self.blocks.iter().flat_map(|block| &block.added_sinks)
+    }
+
+    /// Whether a path from this node can reach a sink. True for each node if the graph has all
+    /// edges.
+    pub fn reaches_sink(&self, id: &DataFlowNodeId) -> bool {
+        self.reaches_sink.as_ref().is_none_or(|reaches_sink| {
+            self.number(id)
+                .is_some_and(|number| reaches_sink[self.general(number) as usize])
+        })
     }
 
     /// The calls in whose context the program has a vertex with edges for this node, or `None`
@@ -564,21 +592,102 @@ fn read_task<'g>(
     (calls, edges)
 }
 
+/// For each general node, whether it reaches a sink. This does not look at the calls, the fields or
+/// the sanitizers of a path, so it is true for each node from which the forward search can reach a
+/// sink: to leave out the others cannot lose a finding.
+fn nodes_reaching_sinks(
+    edges: &[Vec<Vec<RawEdge>>],
+    general: &[u32],
+    sinks: impl Iterator<Item = u32>,
+    workers: &Workers,
+) -> Vec<bool> {
+    let count = general.len();
+    let lists: Vec<&[RawEdge]> = edges.iter().flatten().map(Vec::as_slice).collect();
+    let edge_count: usize = lists.iter().map(|list| list.len()).sum();
+    assert!(
+        edge_count < NONE as usize,
+        "too many edges in the data-flow graph"
+    );
+    // No path takes an aggregate edge.
+    let taken = |list: &'_ [RawEdge]| {
+        let mut taken = vec![];
+        for edge in list {
+            if edge.path.kind != PathKind::Aggregate {
+                taken.push((general[edge.from as usize], general[edge.to as usize]));
+            }
+        }
+        taken
+    };
+
+    // The edges in reverse. First the end of the list of each node, then each edge goes to the
+    // last free position of its list. Then each end is the start.
+    let starts: Vec<AtomicU32> = (0..=count).map(|_| AtomicU32::new(0)).collect();
+    workers.map(lists.clone(), |_, list| {
+        for (_, to) in taken(list) {
+            starts[to as usize].fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    let mut total = 0;
+    for start in &starts {
+        total += start.load(Ordering::Relaxed);
+        start.store(total, Ordering::Relaxed);
+    }
+    let origins: Vec<AtomicU32> = (0..total).map(|_| AtomicU32::new(0)).collect();
+    workers.map(lists, |_, list| {
+        for (from, to) in taken(list) {
+            let position = starts[to as usize].fetch_sub(1, Ordering::Relaxed) - 1;
+            origins[position as usize].store(from, Ordering::Relaxed);
+        }
+    });
+
+    let reached: Vec<AtomicBool> = (0..count).map(|_| AtomicBool::new(false)).collect();
+    let is_new = |node: &u32| !reached[*node as usize].swap(true, Ordering::Relaxed);
+    let sinks = sinks.map(|sink| general[sink as usize]);
+    let mut frontier: Vec<u32> = sinks.filter(is_new).collect();
+    while !frontier.is_empty() {
+        let next = workers.map(frontier.chunks(4096).collect(), |_, nodes: &[u32]| {
+            let mut next = vec![];
+            for node in nodes {
+                let start = starts[*node as usize].load(Ordering::Relaxed) as usize;
+                let end = starts[*node as usize + 1].load(Ordering::Relaxed) as usize;
+                let origins = origins[start..end].iter();
+                next.extend(
+                    origins
+                        .map(|from| from.load(Ordering::Relaxed))
+                        .filter(is_new),
+                );
+            }
+            next
+        });
+        frontier = next.into_iter().flatten().collect();
+    }
+    reached.into_iter().map(AtomicBool::into_inner).collect()
+}
+
 impl<'g> Block<'g> {
     fn new(
         block: usize,
         lists: Vec<Vec<RawEdge<'g>>>,
-        count: usize,
+        general: &[u32],
+        reaches_sink: Option<&[bool]>,
         id: impl Fn(u32) -> Cow<'g, DataFlowNodeId>,
         interner: &Interner,
     ) -> Self {
         let first = block << BLOCK_BITS;
-        let size = (count - first).min(1 << BLOCK_BITS);
-        let all = || lists.iter().flatten();
+        let size = (general.len() - first).min(1 << BLOCK_BITS);
+        // To a sink, no path takes an aggregate edge. A query reports at each node that has an
+        // edge, also one that no path takes.
+        let is_kept = |edge: &&RawEdge| {
+            reaches_sink.is_none_or(|reaches_sink| {
+                reaches_sink[general[edge.to as usize] as usize]
+                    && edge.path.kind != PathKind::Aggregate
+            })
+        };
+        let kept = || lists.iter().flatten().filter(is_kept);
         // First count the edges of each node, then put each one at the next free position of its
         // node.
         let mut starts = vec![0u32; size + 1];
-        for edge in all() {
+        for edge in kept() {
             starts[edge.from as usize - first + 1] += 1;
         }
         for index in 0..size {
@@ -586,7 +695,7 @@ impl<'g> Block<'g> {
         }
         let mut next = starts.clone();
         let mut sorted: Vec<Option<&RawEdge>> = vec![None; starts[size] as usize];
-        for edge in all() {
+        for edge in kept() {
             let position = &mut next[edge.from as usize - first];
             sorted[*position as usize] = Some(edge);
             *position += 1;
@@ -594,6 +703,13 @@ impl<'g> Block<'g> {
 
         let mut edges: Vec<Edge> = Vec::with_capacity(sorted.len());
         let mut first_edges = Vec::with_capacity(size + 1);
+        let mut added_sinks = FxHashSet::default();
+        for path in lists.iter().flatten().map(|edge| edge.path) {
+            added_sinks.extend(path.added_taints.iter().cloned());
+            for (_, to) in &path.source_transforms {
+                added_sinks.extend(get_sinks_for_sources(to));
+            }
+        }
         let mut by_target: FxHashMap<u32, Vec<&'g DataFlowPath>> = FxHashMap::default();
         for index in 0..size {
             let node_edges = &sorted[starts[index] as usize..starts[index + 1] as usize];
@@ -627,6 +743,7 @@ impl<'g> Block<'g> {
         Self {
             starts: first_edges,
             edges,
+            added_sinks,
         }
     }
 }
