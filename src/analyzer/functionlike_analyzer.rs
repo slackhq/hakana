@@ -1920,7 +1920,7 @@ pub(crate) fn update_analysis_result_with_tast(
         if !ignore_taint_path {
             analysis_result
                 .program_dataflow_graph
-                .add_graph(analysis_data.data_flow_graph);
+                .add_function_graph(*file_path, analysis_data.data_flow_graph);
         }
     } else {
         analysis_result

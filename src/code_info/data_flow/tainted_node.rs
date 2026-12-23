@@ -90,7 +90,7 @@ impl TaintedNode {
     pub fn get_trace(&self, interner: &Interner, root_dir: &str) -> String {
         let mut source_descriptor = format!(
             "{}{}",
-            self.id.to_label(interner),
+            self.id.to_trace_label(interner, root_dir),
             if let Some(pos) = &self.pos {
                 format!(
                     " ({}:{}:{})",
