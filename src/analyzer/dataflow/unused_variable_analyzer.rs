@@ -18,7 +18,8 @@ use rustc_hash::FxHashSet;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use crate::dataflow::program_analyzer::{should_ignore_array_fetch, should_ignore_property_fetch};
+use crate::dataflow::search_graph::is_passive;
+use crate::dataflow::taint_search::{should_ignore_array_fetch, should_ignore_property_fetch};
 use crate::function_analysis_data::FunctionAnalysisData;
 use crate::statements_analyzer::StatementsAnalyzer;
 use hakana_code_info::data_flow::graph::DataFlowGraph;
@@ -527,23 +528,17 @@ fn get_variable_child_nodes(
                 continue;
             }
 
-            if should_ignore_array_fetch(
-                &path.kind,
-                &ArrayDataKind::ArrayKey,
-                &generated_source.path_types,
-            ) {
-                continue;
-            }
-
-            if should_ignore_array_fetch(
-                &path.kind,
-                &ArrayDataKind::ArrayValue,
-                &generated_source.path_types,
-            ) {
-                continue;
-            }
-
-            if should_ignore_property_fetch(&path.kind, &generated_source.path_types) {
+            let previous = || {
+                generated_source
+                    .path_types
+                    .iter()
+                    .rev()
+                    .filter(|kind| !is_passive(kind))
+            };
+            if should_ignore_array_fetch(&path.kind, &ArrayDataKind::ArrayKey, previous())
+                || should_ignore_array_fetch(&path.kind, &ArrayDataKind::ArrayValue, previous())
+                || should_ignore_property_fetch(&path.kind, previous())
+            {
                 continue;
             }
 
