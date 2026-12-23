@@ -51,15 +51,18 @@ pub fn find_tainted_data(
         threads,
     );
 
-    // Graph/interner insertion order can vary between scans. Keep independent
-    // source findings at the same sink stable in reports and snapshots.
-    new_issues.sort_by(|a, b| {
+    sort_issues(&mut new_issues);
+    new_issues
+}
+
+/// Graph/interner insertion order can vary between scans. Keep independent
+/// source findings at the same sink stable in reports and snapshots.
+fn sort_issues(issues: &mut [Issue]) {
+    issues.sort_by(|a, b| {
         a.pos
             .cmp(&b.pos)
             .then_with(|| a.description.cmp(&b.description))
     });
-
-    new_issues
 }
 
 pub fn find_connections(
@@ -90,6 +93,7 @@ pub fn find_connections(
         threads,
     );
 
+    sort_issues(&mut new_issues);
     new_issues
 }
 
@@ -1457,6 +1461,31 @@ mod security_search_tests {
             },
         });
         id
+    }
+
+    #[test]
+    fn the_findings_of_a_query_do_not_have_the_order_of_a_hash_map() {
+        let mut interner = Interner::default();
+        let pos = position(&mut interner);
+        let mut graph = DataFlowGraph::new(GraphKind::WholeProgram(WholeProgramKind::Query));
+        let target = vertex(&mut graph, DataFlowNodeId::String("target".into()), pos);
+        let end = vertex(&mut graph, DataFlowNodeId::String("end".into()), pos);
+        graph.add_path(&target, &end, PathKind::Default, vec![], vec![]);
+        for index in 0..40 {
+            let source = DataFlowNode {
+                id: DataFlowNodeId::String(format!("source {index:02}")),
+                kind: DataFlowNodeKind::DataSource {
+                    pos,
+                    target_id: "target".to_string(),
+                },
+            };
+            graph.add_node(source.clone());
+            graph.add_path(&source.id, &target, PathKind::Default, vec![], vec![]);
+        }
+        let config = Config::new("project".into(), FxHashSet::default());
+        let issues = find_connections(&graph, &config, &interner, 1);
+        assert_eq!(issues.len(), 41);
+        assert!(issues.is_sorted_by_key(|issue| (issue.pos, issue.description.clone())));
     }
 
     #[test]
