@@ -13,50 +13,56 @@ pub struct MethodReceiver {
     pub classes: Vec<StrId>,
 }
 
-pub fn method_receiver_bindings<'a>(
-    paths: impl Iterator<Item = &'a PathKind>,
-) -> Option<BTreeMap<MethodIdentifier, Vec<StrId>>> {
-    let mut bindings = BTreeMap::<MethodIdentifier, Vec<StrId>>::new();
-    for path in paths {
-        if let PathKind::MethodReturn(receiver) = path {
-            if receiver.caller.is_none() {
-                if receiver.classes.is_empty()
-                    || bindings.remove(&receiver.callee).is_some_and(|previous| {
-                        !previous
-                            .iter()
-                            .any(|class| receiver.classes.binary_search(class).is_ok())
-                    })
-                {
-                    return None;
-                }
-                continue;
-            }
-            if let Some((caller, possible_classes)) = &receiver.caller
-                && receiver.classes == **possible_classes
-                && !bindings.contains_key(&receiver.callee)
-                && !bindings.contains_key(caller)
-            {
-                continue;
-            }
-            let mut classes = receiver.classes.clone();
-            if let Some(previous) = bindings.remove(&receiver.callee) {
-                classes.retain(|class| previous.binary_search(class).is_ok());
-            }
-            if let Some((caller, possible_classes)) = &receiver.caller {
-                if let Some(previous) = bindings.remove(caller) {
-                    classes.retain(|class| previous.binary_search(class).is_ok());
-                }
-                classes.retain(|class| possible_classes.binary_search(class).is_ok());
-                if classes.is_empty() {
-                    return None;
-                }
-                if classes != **possible_classes {
-                    bindings.insert(*caller, classes);
-                }
-            }
+/// The classes that the receiver of each method can have on a path.
+pub type ReceiverBindings = BTreeMap<MethodIdentifier, Vec<StrId>>;
+
+/// The bindings of a path after one more method return, or `None` if no receiver can take it.
+pub fn bind_method_receiver(
+    mut bindings: ReceiverBindings,
+    receiver: &MethodReceiver,
+) -> Option<ReceiverBindings> {
+    let Some((caller, possible_classes)) = &receiver.caller else {
+        if receiver.classes.is_empty()
+            || bindings.remove(&receiver.callee).is_some_and(|previous| {
+                !previous
+                    .iter()
+                    .any(|class| receiver.classes.binary_search(class).is_ok())
+            })
+        {
+            return None;
         }
+        return Some(bindings);
+    };
+    if receiver.classes == **possible_classes
+        && !bindings.contains_key(&receiver.callee)
+        && !bindings.contains_key(caller)
+    {
+        return Some(bindings);
+    }
+    let mut classes = receiver.classes.clone();
+    if let Some(previous) = bindings.remove(&receiver.callee) {
+        classes.retain(|class| previous.binary_search(class).is_ok());
+    }
+    if let Some(previous) = bindings.remove(caller) {
+        classes.retain(|class| previous.binary_search(class).is_ok());
+    }
+    classes.retain(|class| possible_classes.binary_search(class).is_ok());
+    if classes.is_empty() {
+        return None;
+    }
+    if classes != **possible_classes {
+        bindings.insert(*caller, classes);
     }
     Some(bindings)
+}
+
+pub fn method_receiver_bindings<'a>(
+    mut paths: impl Iterator<Item = &'a PathKind>,
+) -> Option<ReceiverBindings> {
+    paths.try_fold(ReceiverBindings::new(), |bindings, path| match path {
+        PathKind::MethodReturn(receiver) => bind_method_receiver(bindings, receiver),
+        _ => Some(bindings),
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Display)]
