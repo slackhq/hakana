@@ -160,6 +160,12 @@ pub(crate) fn check_template_result(
 ) {
 }
 
+/// Whether types only fail to match because one of them has an `any` inside.
+fn is_mismatch_from_nested_any(comparison: &TypeComparisonResult) -> bool {
+    comparison.type_coerced.unwrap_or(false)
+        && comparison.type_coerced_from_nested_any.unwrap_or(false)
+}
+
 pub(crate) fn reconcile_lower_bounds_with_upper_bounds(
     lower_bounds: &[TemplateBound],
     upper_bounds: &[TemplateBound],
@@ -216,9 +222,7 @@ pub(crate) fn reconcile_lower_bounds_with_upper_bounds(
                 has_issue = true;
                 let kind = if relevant_lower_bound.bound_type.is_mixed() {
                     IssueKind::MixedArgument
-                } else if comparison.type_coerced.unwrap_or(false)
-                    && comparison.type_coerced_from_nested_any.unwrap_or(false)
-                {
+                } else if is_mismatch_from_nested_any(&comparison) {
                     IssueKind::LessSpecificNestedAnyArgumentType
                 } else {
                     IssueKind::IncompatibleTypeParameters
@@ -295,29 +299,40 @@ pub(crate) fn reconcile_lower_bounds_with_upper_bounds(
         // Display names retain shape aliases, so equal types can have different
         // IDs. Invariant bounds must agree semantically in both directions.
         let first_equality_type = &bounds_with_equality[0].bound_type;
-        let has_conflicting_equalities = bounds_with_equality.iter().skip(1).any(|bound| {
-            [&bound.bound_type, first_equality_type]
-                .into_iter()
-                .zip([first_equality_type, &bound.bound_type])
-                .any(|(input, container)| {
-                    !union_type_comparator::is_contained_by(
-                        codebase,
-                        statements_analyzer.get_file_path(),
-                        input,
-                        container,
-                        false,
-                        false,
-                        false,
-                        &mut TypeComparisonResult::new(),
-                    )
-                })
-        });
+        let mut has_conflicting_equalities = false;
+        // Only an `any` is at fault if it is behind every conflict.
+        let mut conflicts_from_any = true;
+        for bound in bounds_with_equality.iter().skip(1) {
+            for (input, container) in [
+                (&bound.bound_type, first_equality_type),
+                (first_equality_type, &bound.bound_type),
+            ] {
+                let mut comparison = TypeComparisonResult::new();
+                if !union_type_comparator::is_contained_by(
+                    codebase,
+                    statements_analyzer.get_file_path(),
+                    input,
+                    container,
+                    false,
+                    false,
+                    false,
+                    &mut comparison,
+                ) {
+                    has_conflicting_equalities = true;
+                    conflicts_from_any &= is_mismatch_from_nested_any(&comparison);
+                }
+            }
+        }
 
         if has_conflicting_equalities {
             has_issue = true;
             analysis_data.maybe_add_issue(
                 Issue::new(
-                    IssueKind::IncompatibleTypeParameters,
+                    if conflicts_from_any {
+                        IssueKind::IncompatibleNestedAnyTypeParameters
+                    } else {
+                        IssueKind::IncompatibleTypeParameters
+                    },
                     format!(
                         "Incompatible types found for {} (must have only one of {})",
                         "type variable",
@@ -332,7 +347,9 @@ pub(crate) fn reconcile_lower_bounds_with_upper_bounds(
         } else {
             'outer: for lower_bound in relevant_lower_bounds {
                 if lower_bound.equality_bound_classlike.is_none() {
+                    let mut mismatch_from_any = false;
                     for bound_with_equality in &bounds_with_equality {
+                        let mut comparison = TypeComparisonResult::new();
                         if union_type_comparator::is_contained_by(
                             codebase,
                             statements_analyzer.get_file_path(),
@@ -341,16 +358,21 @@ pub(crate) fn reconcile_lower_bounds_with_upper_bounds(
                             false,
                             false,
                             false,
-                            &mut TypeComparisonResult::new(),
+                            &mut comparison,
                         ) {
                             continue 'outer;
                         }
+                        mismatch_from_any |= is_mismatch_from_nested_any(&comparison);
                     }
 
                     has_issue = true;
                     analysis_data.maybe_add_issue(
                         Issue::new(
-                            IssueKind::IncompatibleTypeParameters,
+                            if mismatch_from_any {
+                                IssueKind::IncompatibleNestedAnyTypeParameters
+                            } else {
+                                IssueKind::IncompatibleTypeParameters
+                            },
                             format!(
                                 "Incompatible types found for {} ({} is not in {})",
                                 "type variable",

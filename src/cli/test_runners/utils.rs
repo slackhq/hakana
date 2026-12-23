@@ -22,6 +22,9 @@ pub fn augment_with_local_config(dir: &str, analysis_config: &mut config::Config
             panic!("invalid test config file {}", config_path_str);
         };
 
+        if let Some(ignore_mixed_issues) = test_config.ignore_mixed_issues {
+            analysis_config.ignore_mixed_issues = ignore_mixed_issues;
+        }
         if let Some(max_changes_allowed) = test_config.max_changes_allowed {
             analysis_config.max_changes_allowed = max_changes_allowed;
         }
