@@ -12,28 +12,33 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::time::Instant;
 
+use super::search_graph::SearchGraph;
+use super::workers::Workers;
 use crate::config::Config;
 use hakana_code_info::code_location::FilePath;
-use hakana_code_info::data_flow::graph::DataFlowGraph;
 use hakana_code_info::data_flow::path::ArrayDataKind;
 use hakana_code_info::data_flow::path::PathKind;
+use hakana_code_info::data_flow::program_graph::ProgramGraph;
+use hakana_code_info::data_flow::stable_order::call_key;
 use hakana_code_info::data_flow::tainted_node::TaintedNode;
 use hakana_code_info::issue::Issue;
 use hakana_code_info::issue::IssueKind;
 use hakana_code_info::taint::{SinkType, SourceType, get_sinks_for_sources};
 
 pub fn find_tainted_data(
-    graph: &DataFlowGraph,
+    program: &ProgramGraph,
     config: &Config,
     interner: &Interner,
     threads: u8,
 ) -> Vec<Issue> {
     let mut new_issues = vec![];
+    let executor = FrontierExecutor::new(threads);
+    let graph = SearchGraph::new(program, interner, &Workers::new(threads));
 
     let sources = graph
         .sources
-        .values()
-        .map(|v| Arc::new(TaintedNode::from(v)))
+        .iter()
+        .map(|(_, v)| Arc::new(TaintedNode::from(v)))
         .collect::<Vec<_>>();
 
     info!("Security analysis: detecting paths");
@@ -42,36 +47,40 @@ pub fn find_tainted_data(
 
     find_paths_to_sinks(
         sources,
-        graph,
+        &graph,
         config,
         &mut new_issues,
         true,
         interner,
         true,
-        threads,
+        &executor,
     );
 
-    sort_issues(&mut new_issues);
+    sort_issues(&mut new_issues, interner);
     new_issues
 }
 
 /// Graph/interner insertion order can vary between scans. Keep independent
 /// source findings at the same sink stable in reports and snapshots.
-fn sort_issues(issues: &mut [Issue]) {
+fn sort_issues(issues: &mut [Issue], interner: &Interner) {
     issues.sort_by(|a, b| {
-        a.pos
-            .cmp(&b.pos)
+        let file = |issue: &Issue| interner.lookup(&issue.pos.file_path.0);
+        file(a)
+            .cmp(file(b))
+            .then_with(|| a.pos.cmp(&b.pos))
             .then_with(|| a.description.cmp(&b.description))
     });
 }
 
 pub fn find_connections(
-    graph: &DataFlowGraph,
+    program: &ProgramGraph,
     config: &Config,
     interner: &Interner,
     threads: u8,
 ) -> Vec<Issue> {
     let mut new_issues = vec![];
+    let executor = FrontierExecutor::new(threads);
+    let graph = SearchGraph::new(program, interner, &Workers::new(threads));
 
     let sources = graph
         .sources
@@ -84,28 +93,28 @@ pub fn find_connections(
 
     find_paths_to_sinks(
         sources,
-        graph,
+        &graph,
         config,
         &mut new_issues,
         false,
         interner,
         false,
-        threads,
+        &executor,
     );
 
-    sort_issues(&mut new_issues);
+    sort_issues(&mut new_issues, interner);
     new_issues
 }
 
 fn find_paths_to_sinks(
     mut sources: Vec<Arc<TaintedNode>>,
-    graph: &DataFlowGraph,
+    graph: &SearchGraph,
     config: &Config,
     new_issues: &mut Vec<Issue>,
     match_sinks: bool,
     interner: &Interner,
     prune_unreachable: bool,
-    threads: u8,
+    executor: &FrontierExecutor,
 ) {
     let ignored_pairs = match_sinks
         .then(|| IgnoredSinkPairs::new(config, graph))
@@ -134,13 +143,12 @@ fn find_paths_to_sinks(
     }
     let mut seen_sources = VisitedSet::new();
     let uri_prefix_functions =
-        hakana_code_info::data_flow::uri_prefix::resolve(&graph.uri_prefix_returns);
+        hakana_code_info::data_flow::uri_prefix::resolve(graph.uri_prefix_returns);
 
     for source in &sources {
         seen_sources.insert(StateKey::new(source.get_unique_source_id(interner)));
     }
 
-    let executor = FrontierExecutor::new(threads);
     info!(" - forward traversal workers: {}", executor.workers());
 
     if !match_sinks || !graph.sinks.is_empty() {
@@ -553,7 +561,7 @@ struct Expansion {
 
 fn expand_source(
     source: Arc<TaintedNode>,
-    graph: &DataFlowGraph,
+    graph: &SearchGraph,
     config: &Config,
     uri_prefix_functions: &FxHashSet<
         hakana_code_info::functionlike_identifier::FunctionLikeIdentifier,
@@ -567,7 +575,7 @@ fn expand_source(
     visit: &mut impl FnMut(String, TaintedNode),
 ) -> usize {
     let now = log_enabled!(Level::Debug).then(Instant::now);
-    let generated_sources = get_specialized_sources(graph, source.clone());
+    let generated_sources = get_specialized_sources(graph, source.clone(), interner);
     let source_count = generated_sources.len();
     for generated_source in generated_sources {
         get_child_nodes(
@@ -609,19 +617,22 @@ fn reachability_id(id: &DataFlowNodeId) -> DataFlowNodeId {
     }
 }
 
-fn nodes_reaching_sinks(graph: &DataFlowGraph) -> FxHashSet<DataFlowNodeId> {
+fn nodes_reaching_sinks(graph: &SearchGraph) -> FxHashSet<DataFlowNodeId> {
     let mut predecessors: FxHashMap<DataFlowNodeId, Vec<DataFlowNodeId>> = FxHashMap::default();
-    for (from, edges) in &graph.forward_edges {
-        for (to, paths) in edges {
-            if paths.iter().any(|path| path.kind != PathKind::Aggregate) {
+    for (from, edges) in graph.all_edges() {
+        for edge in edges {
+            if edge.path.kind != PathKind::Aggregate {
                 predecessors
-                    .entry(reachability_id(to))
+                    .entry(reachability_id(&graph.id(edge.to)))
                     .or_default()
-                    .push(reachability_id(from));
+                    .push(reachability_id(&graph.id(from)));
             }
         }
     }
-    let mut reachable: FxHashSet<_> = graph.sinks.keys().map(reachability_id).collect();
+    let sinks = graph.sinks.keys();
+    let mut reachable: FxHashSet<_> = sinks
+        .map(|sink| reachability_id(&graph.id(*sink)))
+        .collect();
     let mut queue: std::collections::VecDeque<_> = reachable.iter().cloned().collect();
     while let Some(node) = queue.pop_front() {
         if let Some(parents) = predecessors.get(&node) {
@@ -636,18 +647,19 @@ fn nodes_reaching_sinks(graph: &DataFlowGraph) -> FxHashSet<DataFlowNodeId> {
 }
 
 fn get_specialized_sources(
-    graph: &DataFlowGraph,
+    graph: &SearchGraph,
     source: Arc<TaintedNode>,
+    interner: &Interner,
 ) -> Vec<Arc<TaintedNode>> {
     let mut generated_sources = vec![];
 
-    if graph.forward_edges.contains_key(&source.id) {
+    if graph.has_edges(&source.id) {
         generated_sources.push(source.clone());
     }
 
     if source.is_specialized {
         let (unspecialized_id, specialization_key) = source.id.unspecialize();
-        if graph.forward_edges.contains_key(&unspecialized_id) {
+        if graph.has_edges(&unspecialized_id) {
             let mut new_source = (*source).clone();
 
             new_source.id = unspecialized_id;
@@ -661,30 +673,32 @@ fn get_specialized_sources(
 
             generated_sources.push(Arc::new(new_source));
         }
-    } else if let Some(specializations) = graph.specializations.get(&source.id) {
+    } else if let Some(specializations) = graph.specializations(&source.id) {
         for specialization in specializations {
             if source.specialized_calls.is_empty()
-                || source.specialized_calls.contains_key(specialization)
+                || source.specialized_calls.contains_key(&specialization)
             {
                 let new_id = source.id.specialize(specialization.0, specialization.1);
 
-                if graph.forward_edges.contains_key(&new_id) {
+                if graph.has_edges(&new_id) {
                     let mut new_source = (*source).clone();
                     new_source.id = new_id;
 
                     new_source.is_specialized = false;
-                    new_source.specialized_calls.remove(specialization);
+                    new_source.specialized_calls.remove(&specialization);
 
                     generated_sources.push(Arc::new(new_source));
                 }
             }
         }
     } else {
-        for (key, map) in &source.specialized_calls {
+        let mut calls: Vec<_> = source.specialized_calls.iter().collect();
+        calls.sort_by_key(|(call, _)| call_key(**call, interner));
+        for (key, map) in calls {
             if map.contains(&source.id) {
                 let new_forward_edge_id = source.id.specialize(key.0, key.1);
 
-                if graph.forward_edges.contains_key(&new_forward_edge_id) {
+                if graph.has_edges(&new_forward_edge_id) {
                     let mut new_source = (*source).clone();
                     new_source.id = new_forward_edge_id;
                     new_source.is_specialized = false;
@@ -698,7 +712,7 @@ fn get_specialized_sources(
 }
 
 fn get_child_nodes(
-    graph: &DataFlowGraph,
+    graph: &SearchGraph,
     config: &Config,
     uri_prefix_functions: &FxHashSet<
         hakana_code_info::functionlike_identifier::FunctionLikeIdentifier,
@@ -713,7 +727,8 @@ fn get_child_nodes(
     interner: &Interner,
     visit: &mut impl FnMut(String, TaintedNode),
 ) {
-    if let Some(forward_edges) = graph.forward_edges.get(&generated_source.id) {
+    let forward_edges = graph.edges(&generated_source.id);
+    if !forward_edges.is_empty() {
         if !match_sinks {
             for t in source_taints {
                 if let SinkType::Custom(target_id) = t
@@ -737,22 +752,16 @@ fn get_child_nodes(
         // The step before each new node in its trace, made when the first new node needs it.
         let mut trace_parent: Option<Arc<TaintedNode>> = None;
 
-        for (to_id, path) in forward_edges
-            .iter()
-            .flat_map(|(to_id, paths)| paths.iter().map(move |path| (to_id, path)))
-        {
+        for edge in forward_edges {
+            let path = edge.path;
+            let to_id = &*graph.id(edge.to);
             if sink_reachable.is_some_and(|reachable| !reachable.contains(&reachability_id(to_id)))
             {
                 continue;
             }
-            let destination_node = if let Some(n) = graph.vertices.get(to_id) {
-                n
-            } else if let Some(n) = graph.sinks.get(to_id) {
-                n
-            } else {
-                println!("nothing found for {}", to_id.to_string(interner));
-                panic!();
-            };
+            let destination_node = graph.node(edge.to).unwrap_or_else(|| {
+                panic!("nothing found for {}", to_id.to_string(interner));
+            });
 
             if let PathKind::Aggregate = &path.kind {
                 continue;
@@ -896,7 +905,7 @@ fn get_child_nodes(
 
             if match_sinks
                 && !new_destination.has_unread_resource_content()
-                && let Some(sink) = graph.sinks.get(to_id)
+                && let Some(sink) = graph.sink(edge.to)
                 && let DataFlowNodeKind::TaintSink {
                     types,
                     pos: sink_pos,
@@ -1006,7 +1015,7 @@ struct IgnoredSinkPair<'a> {
 }
 
 impl<'a> IgnoredSinkPairs<'a> {
-    fn new(config: &'a Config, graph: &DataFlowGraph) -> Option<Self> {
+    fn new(config: &'a Config, graph: &SearchGraph) -> Option<Self> {
         let mut pairs: Vec<_> = config
             .security_config
             .ignore_sink_files()
@@ -1026,8 +1035,8 @@ impl<'a> IgnoredSinkPairs<'a> {
         pairs.sort_by(|a, b| (a.source, a.sink).cmp(&(b.source, b.sink)));
 
         let mut addable_sinks = FxHashSet::default();
-        for edges in graph.forward_edges.values() {
-            for path in edges.values().flatten() {
+        for (_, edges) in graph.all_edges() {
+            for path in edges.iter().map(|edge| edge.path) {
                 addable_sinks.extend(path.added_taints.iter().map(|sink| sink.to_string()));
                 for (_, to) in &path.source_transforms {
                     addable_sinks.extend(
@@ -1435,10 +1444,62 @@ pub(crate) fn should_ignore_property_fetch(
 mod security_search_tests {
     use super::*;
     use hakana_code_info::code_location::{FilePath, HPos};
-    use hakana_code_info::data_flow::graph::{GraphKind, WholeProgramKind};
+    use hakana_code_info::data_flow::graph::{DataFlowGraph, GraphKind, WholeProgramKind};
     use hakana_code_info::data_flow::node::DataFlowNode;
     use hakana_code_info::function_context::FunctionLikeIdentifier;
     use hakana_code_info::taint::SourceType;
+
+    // These have the names of what they test, and take the graph of one function.
+
+    fn find_tainted_data(
+        graph: &DataFlowGraph,
+        config: &Config,
+        interner: &Interner,
+        threads: u8,
+    ) -> Vec<Issue> {
+        super::find_tainted_data(&graph.clone().into(), config, interner, threads)
+    }
+
+    fn find_connections(
+        graph: &DataFlowGraph,
+        config: &Config,
+        interner: &Interner,
+        threads: u8,
+    ) -> Vec<Issue> {
+        super::find_connections(&graph.clone().into(), config, interner, threads)
+    }
+
+    fn nodes_reaching_sinks(
+        graph: &DataFlowGraph,
+        interner: &Interner,
+    ) -> FxHashSet<DataFlowNodeId> {
+        let program = graph.clone().into();
+        super::nodes_reaching_sinks(&SearchGraph::new(&program, interner, &Workers::new(1)))
+    }
+
+    /// The search from these sources in this order.
+    fn find_paths_to_sinks(
+        sources: Vec<Arc<TaintedNode>>,
+        graph: &DataFlowGraph,
+        config: &Config,
+        new_issues: &mut Vec<Issue>,
+        match_sinks: bool,
+        interner: &Interner,
+        prune_unreachable: bool,
+        threads: u8,
+    ) {
+        let program = graph.clone().into();
+        super::find_paths_to_sinks(
+            sources,
+            &SearchGraph::new(&program, interner, &Workers::new(threads)),
+            config,
+            new_issues,
+            match_sinks,
+            interner,
+            prune_unreachable,
+            &FrontierExecutor::new(threads),
+        );
+    }
 
     fn position(interner: &mut Interner) -> HPos {
         HPos {
@@ -1825,7 +1886,7 @@ mod security_search_tests {
         let dead = vertex(&mut graph, DataFlowNodeId::String("dead".into()), pos);
         graph.add_path(&source, &dead, PathKind::Default, vec![], vec![]);
         graph.add_path(&dead, &sink, PathKind::Aggregate, vec![], vec![]);
-        let reachable = nodes_reaching_sinks(&graph);
+        let reachable = nodes_reaching_sinks(&graph, &interner);
         assert!(reachable.contains(&source));
         assert!(!reachable.contains(&dead));
         let pruned = findings(&graph, &interner, true);
@@ -2577,7 +2638,9 @@ mod security_search_tests {
             let b = vertex(&mut graph, DataFlowNodeId::String("b".into()), pos);
             let added = if addable { vec![SinkType::Sql] } else { vec![] };
             graph.add_path(&a, &b, PathKind::Default, added, vec![]);
-            let pairs = IgnoredSinkPairs::new(&config, &graph).unwrap();
+            let program = graph.clone().into();
+            let search_graph = SearchGraph::new(&program, &interner, &Workers::new(1));
+            let pairs = IgnoredSinkPairs::new(&config, &search_graph).unwrap();
             let state = |bits: Option<Vec<u64>>, sinks: Vec<SinkType>| {
                 let mut node = TaintedNode::from(graph.vertices.get(&a).unwrap());
                 node.taint_sinks = sinks;
@@ -2720,6 +2783,8 @@ mod security_search_tests {
         config: &Config,
         interner: &Interner,
     ) -> (Vec<Issue>, Vec<Vec<Arc<TaintedNode>>>) {
+        let program = graph.clone().into();
+        let graph = &SearchGraph::new(&program, interner, &Workers::new(1));
         let ignored_pairs = IgnoredSinkPairs::new(config, graph);
         if let Some(ignored_pairs) = &ignored_pairs {
             sources = sources
@@ -2727,10 +2792,10 @@ mod security_search_tests {
                 .map(|source| ignored_pairs.with_source_file(source, interner))
                 .collect();
         }
-        let reachable = nodes_reaching_sinks(graph);
+        let reachable = super::nodes_reaching_sinks(graph);
         sources.retain(|source| reachable.contains(&reachability_id(&source.id)));
         let uri_prefix_functions =
-            hakana_code_info::data_flow::uri_prefix::resolve(&graph.uri_prefix_returns);
+            hakana_code_info::data_flow::uri_prefix::resolve(graph.uri_prefix_returns);
         let mut visited = FxHashSet::default();
         for source in &sources {
             visited.insert(source.get_unique_source_id(interner));
@@ -3278,5 +3343,503 @@ mod security_search_tests {
         assert!(seen.len() > 3);
         assert_eq!(issues.len(), 1);
         assert!(issues[0].description.contains("request-0 ("));
+    }
+
+    /// The graph of a program with these functions, each with its file.
+    fn program_of(functions: Vec<(FilePath, DataFlowGraph)>) -> ProgramGraph {
+        let mut program = ProgramGraph::new(GraphKind::WholeProgram(WholeProgramKind::Taint));
+        for (file_path, function) in functions {
+            program.add_function_graph(file_path, function);
+        }
+        program
+    }
+
+    /// The findings of a program, as text, with each function in a file of its own: `part0`,
+    /// `part1`. Each program is built with two orders of its names in the interner, its functions
+    /// are done in many orders, and the search has one and three workers: the findings, their
+    /// traces and their order must be the same in all of them.
+    fn stable_findings(
+        names: &[&str],
+        build: impl Fn(&mut Interner) -> Vec<DataFlowGraph>,
+    ) -> Vec<String> {
+        stable_findings_ignoring("{}", names, build)
+    }
+
+    /// The same, with these pairs of `ignore_sink_files`.
+    fn stable_findings_ignoring(
+        ignored_pairs: &str,
+        names: &[&str],
+        build: impl Fn(&mut Interner) -> Vec<DataFlowGraph>,
+    ) -> Vec<String> {
+        let mut outputs = vec![];
+        for reverse_names in [false, true] {
+            for order in 0.. {
+                let mut interner = Interner::default();
+                let mut names = names.to_vec();
+                names.extend(["part0", "part1", "part2"]);
+                if reverse_names {
+                    names.reverse();
+                }
+                for name in names {
+                    interner.intern(name.to_string());
+                }
+                let mut functions: Vec<_> = build(&mut interner)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, graph)| {
+                        let file = FilePath(interner.intern(format!("part{index}")));
+                        (file, graph)
+                    })
+                    .collect();
+                // Each function is the first one two times: in the order of the list, and
+                // in the other direction.
+                if order == 2 * functions.len() {
+                    break;
+                }
+                if order % 2 == 1 {
+                    functions.reverse();
+                }
+                functions.rotate_left(order / 2);
+                let config = config_ignoring_sink_files(ignored_pairs, &mut interner);
+                for threads in [1, 3] {
+                    let program = program_of(functions.clone());
+                    let issues = super::find_tainted_data(&program, &config, &interner, threads);
+                    let text: Vec<_> = issues
+                        .iter()
+                        .map(|issue| {
+                            let file = interner.lookup(&issue.pos.file_path.0);
+                            format!("{file}:{} {}", issue.pos.start_offset, issue.description)
+                        })
+                        .collect();
+                    let context =
+                        format!("names reversed {reverse_names}, order {order}, {threads}");
+                    outputs.push((context, text));
+                }
+            }
+        }
+        let (_, expected) = outputs[0].clone();
+        for (context, output) in outputs {
+            assert_eq!(output, expected, "{context} workers");
+        }
+        expected
+    }
+
+    fn taint_graph() -> DataFlowGraph {
+        DataFlowGraph::new(GraphKind::WholeProgram(WholeProgramKind::Taint))
+    }
+
+    fn header_source(graph: &mut DataFlowGraph, id: DataFlowNodeId, pos: HPos) -> DataFlowNodeId {
+        graph.add_node(DataFlowNode {
+            id: id.clone(),
+            kind: DataFlowNodeKind::TaintSource {
+                pos: Some(pos),
+                types: vec![SourceType::UriRequestHeader],
+            },
+        });
+        id
+    }
+
+    fn sink_of(
+        graph: &mut DataFlowGraph,
+        name: &str,
+        types: Vec<SinkType>,
+        pos: HPos,
+    ) -> DataFlowNodeId {
+        let id = DataFlowNodeId::String(name.into());
+        graph.add_node(DataFlowNode {
+            id: id.clone(),
+            kind: DataFlowNodeKind::TaintSink { pos, types },
+        });
+        id
+    }
+
+    fn edge(graph: &mut DataFlowGraph, from: &DataFlowNodeId, to: &DataFlowNodeId) {
+        graph.add_path(from, to, PathKind::Default, vec![], vec![]);
+    }
+
+    /// One source goes through a variable in each of eight files to one sink: eight paths of one
+    /// length, and the search reports the first one.
+    #[test]
+    fn the_first_of_two_equal_paths_does_not_depend_on_the_run() {
+        let files = ["c", "a", "h", "e", "b", "g", "d", "f"];
+        let findings = stable_findings(&files, |interner| {
+            let start = in_file(interner, "start.hack");
+            let source = DataFlowNodeId::String("source".into());
+            let function = |interner: &mut Interner, file: &str| {
+                let mut graph = taint_graph();
+                let source = header_source(&mut graph, source.clone(), start);
+                let pos = in_file(interner, file);
+                let name = hakana_code_info::VarId(interner.intern("$x".into()));
+                let through = DataFlowNodeId::Var(name, pos.file_path, 0, 1);
+                let through = vertex(&mut graph, through, pos);
+                let join = vertex(&mut graph, DataFlowNodeId::String("join".into()), start);
+                let sink = sink_of(&mut graph, "sink", vec![SinkType::Sql], start);
+                edge(&mut graph, &source, &through);
+                edge(&mut graph, &through, &join);
+                edge(&mut graph, &join, &sink);
+                graph
+            };
+            files.map(|file| function(interner, file)).into()
+        });
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].contains("$x (a:1:1)"), "{findings:?}");
+    }
+
+    /// Four sources reach one node, and the search follows the first one.
+    #[test]
+    fn the_first_of_two_sources_does_not_depend_on_the_run() {
+        let functions = ["read_c", "read_a", "read_d", "read_b"];
+        let findings = stable_findings(&functions, |interner| {
+            let pos = in_file(interner, "start.hack");
+            functions
+                .map(|name| {
+                    let mut graph = taint_graph();
+                    let name = FunctionLikeIdentifier::Function(interner.intern(name.into()));
+                    let source = header_source(&mut graph, DataFlowNodeId::CallTo(name), pos);
+                    let join = vertex(&mut graph, DataFlowNodeId::String("join".into()), pos);
+                    let sink = sink_of(&mut graph, "sink", vec![SinkType::Sql], pos);
+                    edge(&mut graph, &source, &join);
+                    edge(&mut graph, &join, &sink);
+                    graph
+                })
+                .into()
+        });
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].contains("call to read_a"), "{findings:?}");
+    }
+
+    /// The result of one function goes back to a call in each of four files, and from there to one
+    /// node: the search follows the first call.
+    #[test]
+    fn the_first_of_two_calls_does_not_depend_on_the_run() {
+        let files = ["c", "a", "d", "b"];
+        let findings = stable_findings(&files, |interner| {
+            let start = in_file(interner, "start.hack");
+            let name = FunctionLikeIdentifier::Function(interner.intern("read".into()));
+            let mut read = taint_graph();
+            let source = DataFlowNodeId::String("source".into());
+            let source = header_source(&mut read, source, start);
+            let result = DataFlowNode::get_for_method_return(&name, Some(start), None);
+            read.add_node(result.clone());
+            edge(&mut read, &source, &result.id);
+            let mut functions = vec![read];
+            for file in files {
+                let mut graph = taint_graph();
+                let pos = in_file(interner, file);
+                let result = DataFlowNode::get_for_method_return(&name, Some(start), Some(pos));
+                graph.add_node(result.clone());
+                let name = hakana_code_info::VarId(interner.intern("$x".into()));
+                let through = DataFlowNodeId::Var(name, pos.file_path, 0, 1);
+                let through = vertex(&mut graph, through, pos);
+                let join = vertex(&mut graph, DataFlowNodeId::String("join".into()), start);
+                let sink = sink_of(&mut graph, "sink", vec![SinkType::Sql], start);
+                edge(&mut graph, &result.id, &through);
+                edge(&mut graph, &through, &join);
+                edge(&mut graph, &join, &sink);
+                functions.push(graph);
+            }
+            functions
+        });
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].contains("$x (a:1:1)"), "{findings:?}");
+    }
+
+    /// Three functions have an edge between the same nodes, and each adds another custom kind. The
+    /// three states have one key, so the search finds the sink of the first edge only.
+    #[test]
+    fn the_first_of_two_edges_between_two_nodes_does_not_depend_on_the_run() {
+        let findings = stable_findings(&[], |interner| {
+            let pos = in_file(interner, "start.hack");
+            ["B", "A", "C"]
+                .map(|kind| {
+                    let kind = SinkType::Custom(kind.into());
+                    let mut graph = taint_graph();
+                    let source = DataFlowNodeId::String("source".into());
+                    let source = header_source(&mut graph, source, pos);
+                    let middle = vertex(&mut graph, DataFlowNodeId::String("middle".into()), pos);
+                    graph.add_path(
+                        &source,
+                        &middle,
+                        PathKind::Default,
+                        vec![kind.clone()],
+                        vec![],
+                    );
+                    let name = format!("sink {kind:?}");
+                    let sink = sink_of(&mut graph, &name, vec![kind], pos);
+                    edge(&mut graph, &middle, &sink);
+                    graph
+                })
+                .into()
+        });
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].contains("sink Custom(\"A\")"), "{findings:?}");
+    }
+
+    /// Three functions declare one source, one vertex and one sink, each at another position, and
+    /// the sink also with another kind.
+    #[test]
+    fn the_last_of_two_declarations_of_a_node_does_not_depend_on_the_run() {
+        let files = ["b.hack", "a.hack", "c.hack"];
+        let findings = stable_findings(&files, |interner| {
+            let kinds = [SinkType::Sql, SinkType::Logging, SinkType::HtmlTag];
+            files
+                .iter()
+                .zip(kinds)
+                .map(|(file, kind)| {
+                    let mut graph = taint_graph();
+                    let pos = in_file(interner, file);
+                    let source = DataFlowNodeId::String("source".into());
+                    let source = header_source(&mut graph, source, pos);
+                    let middle = vertex(&mut graph, DataFlowNodeId::String("middle".into()), pos);
+                    let sink = sink_of(&mut graph, "sink", vec![kind], pos);
+                    edge(&mut graph, &source, &middle);
+                    edge(&mut graph, &middle, &sink);
+                    graph
+                })
+                .collect()
+        });
+        assert_eq!(
+            findings,
+            [
+                "project/c.hack:0 Data from a URL query string found its way to an HTML tag using path \
+                source (c.hack:1:1) ----> middle (c.hack:1:1) ----> sink (c.hack:1:1)"
+            ]
+        );
+    }
+
+    /// The label of a closure has the path of its file.
+    #[test]
+    fn the_label_of_a_closure_does_not_depend_on_the_run() {
+        let findings = stable_findings(&["b.hack", "a.hack"], |interner| {
+            let pos = in_file(interner, "a.hack");
+            let closure = FunctionLikeIdentifier::Closure(pos.file_path, 7);
+            let mut graph = taint_graph();
+            let source = header_source(&mut graph, DataFlowNodeId::CallTo(closure), pos);
+            let sink = sink_of(&mut graph, "sink", vec![SinkType::Sql], pos);
+            edge(&mut graph, &source, &sink);
+            vec![graph]
+        });
+        assert!(findings[0].contains("call to a.hack:7 "), "{findings:?}");
+    }
+
+    #[test]
+    fn two_functions_with_the_same_edge_give_one_finding() {
+        let findings = stable_findings(&[], |interner| {
+            let pos = position(interner);
+            let source = DataFlowNodeId::String("source".into());
+            let sink = DataFlowNodeId::String("sink".into());
+            // The first function has the source, the second one the sink, and the two have the edge.
+            let mut first = taint_graph();
+            header_source(&mut first, source.clone(), pos);
+            let mut second = taint_graph();
+            sink_of(&mut second, "sink", vec![SinkType::Sql], pos);
+            for graph in [&mut first, &mut second] {
+                edge(graph, &source, &sink);
+            }
+            vec![first, second]
+        });
+        assert_eq!(findings.len(), 1);
+    }
+
+    /// Two functions declare the nodes of two routes to one sink, and each of them has another one
+    /// of the two in the ignored file. Whichever function counts, one route does not pass that
+    /// file. A mix of the two functions can have both nodes in it, and the finding is lost.
+    #[test]
+    fn the_nodes_of_one_declaration_stay_together() {
+        let pairs = r#"{"UriRequestHeader -> Sql":["z.hack"]}"#;
+        let findings = stable_findings_ignoring(pairs, &["z.hack", "a.hack"], |interner| {
+            let start = in_file(interner, "start.hack");
+            [("z.hack", "a.hack"), ("a.hack", "z.hack")]
+                .map(|(first, second)| {
+                    let mut graph = taint_graph();
+                    let source = DataFlowNodeId::String("source".into());
+                    let source = header_source(&mut graph, source, start);
+                    let sink = sink_of(&mut graph, "sink", vec![SinkType::Sql], start);
+                    for (name, file) in [("first", first), ("second", second)] {
+                        let pos = in_file(interner, file);
+                        let route = DataFlowNodeId::String(name.into());
+                        let route = vertex(&mut graph, route, pos);
+                        edge(&mut graph, &source, &route);
+                        edge(&mut graph, &route, &sink);
+                    }
+                    graph
+                })
+                .into()
+        });
+        assert_eq!(findings.len(), 1);
+    }
+
+    /// The analyzer adds the result of a call as a vertex in the context of the call, and then
+    /// again without `is_specialized`. A path from the function still goes to it.
+    #[test]
+    fn a_vertex_at_a_call_that_is_added_again_stays_in_the_context_of_the_call() {
+        let findings = stable_findings(&[], |interner| {
+            let pos = position(interner);
+            let name = FunctionLikeIdentifier::Function(interner.intern("read".into()));
+            let mut graph = taint_graph();
+            let source = DataFlowNodeId::String("source".into());
+            let source = header_source(&mut graph, source, pos);
+            let result = DataFlowNode::get_for_method_return(&name, Some(pos), None);
+            let at_call = DataFlowNode::get_for_method_return(&name, Some(pos), Some(pos));
+            graph.add_node(result.clone());
+            graph.add_node(at_call.clone());
+            vertex(&mut graph, at_call.id.clone(), pos);
+            let sink = sink_of(&mut graph, "sink", vec![SinkType::Sql], pos);
+            edge(&mut graph, &source, &result.id);
+            edge(&mut graph, &at_call.id, &sink);
+            vec![graph]
+        });
+        assert_eq!(findings.len(), 1);
+    }
+
+    /// The same with two sinks: each function has one SQL sink and one HTML sink, the other way
+    /// round. Whichever function counts, there is one finding of each kind.
+    #[test]
+    fn the_sinks_of_one_declaration_stay_together() {
+        let findings = stable_findings(&["z.hack", "a.hack"], |interner| {
+            let start = in_file(interner, "start.hack");
+            let sql = (SinkType::Sql, in_file(interner, "a.hack"));
+            let html = (SinkType::HtmlTag, in_file(interner, "z.hack"));
+            [[sql.clone(), html.clone()], [html, sql]]
+                .map(|sinks| {
+                    let mut graph = taint_graph();
+                    let source = DataFlowNodeId::String("source".into());
+                    let source = header_source(&mut graph, source, start);
+                    for (name, (kind, pos)) in ["first", "second"].into_iter().zip(sinks) {
+                        let sink = sink_of(&mut graph, name, vec![kind], pos);
+                        edge(&mut graph, &source, &sink);
+                    }
+                    graph
+                })
+                .into()
+        });
+        assert_eq!(findings.len(), 2);
+        assert!(findings[0].contains("a SQL query"), "{findings:?}");
+        assert!(findings[1].contains("an HTML tag"), "{findings:?}");
+    }
+
+    /// Some functions of a program, each with its file, in the order of the file names. The
+    /// functions declare the same few nodes at different positions, and the sinks and the sources
+    /// also with different kinds. Two functions can be in one file.
+    fn random_files(seed: u64, interner: &mut Interner) -> Vec<(FilePath, DataFlowGraph)> {
+        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let mut below = |limit: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 20) % limit
+        };
+        let kinds = [
+            SinkType::Sql,
+            SinkType::HtmlTag,
+            SinkType::Logging,
+            SinkType::Custom("a".into()),
+            SinkType::Custom("b".into()),
+        ];
+        let sources = [SourceType::UriRequestHeader, SourceType::RawUserData];
+        let mut files = vec![];
+        for index in 0..2 + below(5) {
+            let mut graph = taint_graph();
+            let mut pos = |below: &mut dyn FnMut(u64) -> u64| {
+                let offset = below(4) as u32;
+                HPos {
+                    start_offset: offset,
+                    start_line: offset + 1,
+                    ..in_file(interner, ["a.hack", "m.hack", "z.hack"][below(3) as usize])
+                }
+            };
+            for source in 0..2 {
+                if below(3) > 0 {
+                    graph.add_node(DataFlowNode {
+                        id: DataFlowNodeId::String(format!("source {source}")),
+                        kind: DataFlowNodeKind::TaintSource {
+                            pos: Some(pos(&mut below)),
+                            types: vec![sources[below(2) as usize].clone()],
+                        },
+                    });
+                }
+            }
+            for name in ["v0", "v1", "v2", "v3"] {
+                let pos = pos(&mut below);
+                vertex(&mut graph, DataFlowNodeId::String(name.into()), pos);
+            }
+            for name in ["sink 0", "sink 1"] {
+                let types = vec![kinds[below(5) as usize].clone()];
+                let pos = pos(&mut below);
+                sink_of(&mut graph, name, types, pos);
+            }
+            let from = ["source 0", "source 1", "v0", "v1", "v2", "v3"];
+            let to = ["v0", "v1", "v2", "v3", "sink 0", "sink 1"];
+            for _ in 0..3 + below(6) {
+                let [from, to] =
+                    [from, to].map(|names| DataFlowNodeId::String(names[below(6) as usize].into()));
+                let added = match below(3) {
+                    0 => vec![kinds[below(5) as usize].clone()],
+                    _ => vec![],
+                };
+                graph.add_path(&from, &to, PathKind::Default, added, vec![]);
+            }
+            files.push((
+                FilePath(interner.intern(format!("file{}", index / 2))),
+                graph,
+            ));
+        }
+        files
+    }
+
+    /// The order in which the workers are done does not matter: the output is that of a merge of
+    /// the functions one after the other, in the order of their files.
+    #[test]
+    fn a_program_is_the_merge_of_its_files_in_the_order_of_their_names() {
+        let pairs = r#"{"UriRequestHeader -> Sql":["z.hack"],"RawUserData -> HtmlTag":["a.hack"]}"#;
+        let mut count = 0;
+        for seed in 0..400 {
+            let mut interner = Interner::default();
+            if seed % 2 == 1 {
+                // The names have other numbers than their order.
+                for name in [
+                    "file2",
+                    "file1",
+                    "file0",
+                    "project/z.hack",
+                    "project/a.hack",
+                ] {
+                    interner.intern(name.into());
+                }
+            }
+            let functions = random_files(seed, &mut interner);
+            let config = config_ignoring_sink_files(pairs, &mut interner);
+            let mut merged = taint_graph();
+            for (_, graph) in &functions {
+                merged.add_graph(graph.clone());
+            }
+            let expected = find_tainted_data(&merged, &config, &interner, 1);
+            count += expected.len();
+
+            // The workers have the functions of a file in their order, and the files in any order.
+            let mut files: Vec<Vec<(FilePath, DataFlowGraph)>> = vec![];
+            for function in functions {
+                match files.last_mut() {
+                    Some(file) if file[0].0 == function.0 => file.push(function),
+                    _ => files.push(vec![function]),
+                }
+            }
+            for turn in 0..files.len() {
+                files.rotate_left(1);
+                if turn % 2 == 1 {
+                    files.reverse();
+                }
+                for threads in [1, 3] {
+                    let functions = files.iter().flatten().cloned().collect();
+                    let program = program_of(functions);
+                    let issues = super::find_tainted_data(&program, &config, &interner, threads);
+                    assert_eq!(
+                        issues, expected,
+                        "seed {seed}, turn {turn}, {threads} workers"
+                    );
+                }
+            }
+        }
+        assert!(count > 1000, "only {count} findings");
     }
 }

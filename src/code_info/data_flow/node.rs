@@ -303,6 +303,32 @@ impl DataFlowNodeId {
         }
     }
 
+    /// The label of the node in a trace. A closure has the path of its file there: `to_label` has the
+    /// number of the path, which can be another one in another run.
+    pub fn to_trace_label(&self, interner: &Interner, root_dir: &str) -> String {
+        let label = self.to_label(interner);
+        match self {
+            DataFlowNodeId::CallTo(function)
+            | DataFlowNodeId::SpecializedCallTo(function, ..)
+            | DataFlowNodeId::FunctionLikeArg(function, _)
+            | DataFlowNodeId::SpecializedFunctionLikeArg(function, ..)
+            | DataFlowNodeId::FunctionLikeOut(function, _)
+            | DataFlowNodeId::SpecializedFunctionLikeOut(function, ..)
+            | DataFlowNodeId::ReferenceTo(function) => match function {
+                FunctionLikeIdentifier::Closure(file_path, offset) => {
+                    let path = file_path.get_relative_path(interner, root_dir);
+                    label.replacen(
+                        &function.to_string(interner),
+                        &format!("{path}:{offset}"),
+                        1,
+                    )
+                }
+                _ => label,
+            },
+            _ => label,
+        }
+    }
+
     pub fn specialize(&self, file_path: FilePath, offset: u32) -> DataFlowNodeId {
         match self {
             DataFlowNodeId::CallTo(id) => DataFlowNodeId::SpecializedCallTo(*id, file_path, offset),
@@ -422,6 +448,17 @@ impl Hash for DataFlowNode {
 }
 
 impl DataFlowNode {
+    /// Whether this is a vertex in the context of a call.
+    pub fn is_specialized(&self) -> bool {
+        matches!(
+            self.kind,
+            DataFlowNodeKind::Vertex {
+                is_specialized: true,
+                ..
+            }
+        )
+    }
+
     pub fn get_for_method_argument(
         functionlike_id: &FunctionLikeIdentifier,
         argument_offset: usize,

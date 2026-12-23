@@ -6,10 +6,7 @@ use serde::Serialize;
 
 use crate::{
     code_location::FilePath,
-    data_flow::{
-        graph::{DataFlowGraph, GraphKind},
-        node::DataFlowNodeId,
-    },
+    data_flow::{graph::GraphKind, node::DataFlowNodeId, program_graph::ProgramGraph},
     edit::Edit,
     function_complexity::FunctionComplexity,
     function_context::FunctionLikeIdentifier,
@@ -60,7 +57,7 @@ pub struct AnalysisResult {
     pub insertions: FxHashMap<FilePath, BTreeMap<u32, Vec<String>>>,
     pub codegen: Vec<(String, Result<String, String>)>,
     pub mixed_source_counts: FxHashMap<DataFlowNodeId, FxHashSet<String>>,
-    pub program_dataflow_graph: DataFlowGraph,
+    pub program_dataflow_graph: ProgramGraph,
     pub symbol_references: SymbolReferences,
     pub issue_counts: FxHashMap<IssueKind, usize>,
     pub time_in_analysis: Duration,
@@ -82,7 +79,7 @@ impl AnalysisResult {
             replacements: FxHashMap::default(),
             insertions: FxHashMap::default(),
             mixed_source_counts: FxHashMap::default(),
-            program_dataflow_graph: DataFlowGraph::new(program_dataflow_graph_kind),
+            program_dataflow_graph: ProgramGraph::new(program_dataflow_graph_kind),
             issue_counts: FxHashMap::default(),
             symbol_references,
             time_in_analysis: Duration::default(),
@@ -108,7 +105,7 @@ impl AnalysisResult {
             self.mixed_source_counts.entry(id).or_default().extend(c);
         }
         self.program_dataflow_graph
-            .add_graph(other.program_dataflow_graph);
+            .extend(other.program_dataflow_graph);
         self.symbol_references.extend(other.symbol_references);
         for (kind, count) in other.issue_counts {
             *self.issue_counts.entry(kind).or_insert(0) += count;
