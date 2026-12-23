@@ -1,4 +1,3 @@
-use hakana_code_info::data_flow::node::DataFlowNodeId;
 use hakana_code_info::data_flow::node::DataFlowNodeKind;
 use hakana_str::Interner;
 use hakana_str::StrId;
@@ -33,7 +32,7 @@ pub fn find_tainted_data(
 ) -> Vec<Issue> {
     let mut new_issues = vec![];
     let executor = FrontierExecutor::new(threads);
-    let graph = SearchGraph::new(program, interner, &Workers::new(threads));
+    let graph = SearchGraph::new(program, true, interner, &Workers::new(threads));
 
     let sources = graph
         .sources
@@ -52,7 +51,6 @@ pub fn find_tainted_data(
         &mut new_issues,
         true,
         interner,
-        true,
         &executor,
     );
 
@@ -80,7 +78,7 @@ pub fn find_connections(
 ) -> Vec<Issue> {
     let mut new_issues = vec![];
     let executor = FrontierExecutor::new(threads);
-    let graph = SearchGraph::new(program, interner, &Workers::new(threads));
+    let graph = SearchGraph::new(program, false, interner, &Workers::new(threads));
 
     let sources = graph
         .sources
@@ -98,7 +96,6 @@ pub fn find_connections(
         &mut new_issues,
         false,
         interner,
-        false,
         &executor,
     );
 
@@ -113,7 +110,6 @@ fn find_paths_to_sinks(
     new_issues: &mut Vec<Issue>,
     match_sinks: bool,
     interner: &Interner,
-    prune_unreachable: bool,
     executor: &FrontierExecutor,
 ) {
     let ignored_pairs = match_sinks
@@ -131,16 +127,13 @@ fn find_paths_to_sinks(
     // Backward BFS is deliberately context-insensitive: it over-approximates
     // reachability. The forward BFS still validates every field, sanitizer and
     // call-context transition, so pruning cannot create an invalid witness.
-    let sink_reachable = (match_sinks && prune_unreachable).then(|| nodes_reaching_sinks(graph));
-    if let Some(reachable) = &sink_reachable {
-        let before = sources.len();
-        sources.retain(|source| reachable.contains(&reachability_id(&source.id)));
-        info!(
-            " - backward reachability retained {} of {} sources",
-            sources.len(),
-            before
-        );
-    }
+    let before = sources.len();
+    sources.retain(|source| graph.reaches_sink(&source.id));
+    info!(
+        " - backward reachability retained {} of {} sources",
+        sources.len(),
+        before
+    );
     let mut seen_sources = VisitedSet::new();
     let uri_prefix_functions =
         hakana_code_info::data_flow::uri_prefix::resolve(graph.uri_prefix_returns);
@@ -173,7 +166,6 @@ fn find_paths_to_sinks(
                             graph,
                             config,
                             &uri_prefix_functions,
-                            sink_reachable.as_ref(),
                             ignored_pairs.as_ref(),
                             match_sinks,
                             interner,
@@ -209,7 +201,6 @@ fn find_paths_to_sinks(
                                 graph,
                                 config,
                                 &uri_prefix_functions,
-                                sink_reachable.as_ref(),
                                 ignored_pairs.as_ref(),
                                 match_sinks,
                                 interner,
@@ -313,7 +304,7 @@ fn find_paths_to_sinks(
 
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let visited = (sources, seen_sources, sink_reachable);
+        let visited = (sources, seen_sources);
         // If no thread can start, the closure is dropped here, and the data with it.
         let _ = std::thread::Builder::new().spawn(move || drop(visited));
     }
@@ -566,7 +557,6 @@ fn expand_source(
     uri_prefix_functions: &FxHashSet<
         hakana_code_info::functionlike_identifier::FunctionLikeIdentifier,
     >,
-    sink_reachable: Option<&FxHashSet<DataFlowNodeId>>,
     ignored_pairs: Option<&IgnoredSinkPairs>,
     match_sinks: bool,
     interner: &Interner,
@@ -586,7 +576,6 @@ fn expand_source(
             &source.taint_sinks,
             new_issues,
             report_states,
-            sink_reachable,
             ignored_pairs,
             match_sinks,
             interner,
@@ -604,46 +593,6 @@ fn expand_source(
         }
     }
     source_count
-}
-
-fn reachability_id(id: &DataFlowNodeId) -> DataFlowNodeId {
-    match id {
-        DataFlowNodeId::SpecializedCallTo(..)
-        | DataFlowNodeId::SpecializedFunctionLikeArg(..)
-        | DataFlowNodeId::SpecializedFunctionLikeOut(..)
-        | DataFlowNodeId::SpecializedThisBeforeMethod(..)
-        | DataFlowNodeId::SpecializedThisAfterMethod(..) => id.unspecialize().0,
-        _ => id.clone(),
-    }
-}
-
-fn nodes_reaching_sinks(graph: &SearchGraph) -> FxHashSet<DataFlowNodeId> {
-    let mut predecessors: FxHashMap<DataFlowNodeId, Vec<DataFlowNodeId>> = FxHashMap::default();
-    for (from, edges) in graph.all_edges() {
-        for edge in edges {
-            if edge.path.kind != PathKind::Aggregate {
-                predecessors
-                    .entry(reachability_id(&graph.id(edge.to)))
-                    .or_default()
-                    .push(reachability_id(&graph.id(from)));
-            }
-        }
-    }
-    let sinks = graph.sinks.keys();
-    let mut reachable: FxHashSet<_> = sinks
-        .map(|sink| reachability_id(&graph.id(*sink)))
-        .collect();
-    let mut queue: std::collections::VecDeque<_> = reachable.iter().cloned().collect();
-    while let Some(node) = queue.pop_front() {
-        if let Some(parents) = predecessors.get(&node) {
-            for parent in parents {
-                if reachable.insert(parent.clone()) {
-                    queue.push_back(parent.clone());
-                }
-            }
-        }
-    }
-    reachable
 }
 
 fn get_specialized_sources(
@@ -721,7 +670,6 @@ fn get_child_nodes(
     source_taints: &Vec<SinkType>,
     new_issues: &mut Vec<Issue>,
     report_states: &mut Vec<String>,
-    sink_reachable: Option<&FxHashSet<DataFlowNodeId>>,
     ignored_pairs: Option<&IgnoredSinkPairs>,
     match_sinks: bool,
     interner: &Interner,
@@ -755,10 +703,6 @@ fn get_child_nodes(
         for edge in forward_edges {
             let path = edge.path;
             let to_id = &*graph.id(edge.to);
-            if sink_reachable.is_some_and(|reachable| !reachable.contains(&reachability_id(to_id)))
-            {
-                continue;
-            }
             let destination_node = graph.node(edge.to).unwrap_or_else(|| {
                 panic!("nothing found for {}", to_id.to_string(interner));
             });
@@ -1034,19 +978,8 @@ impl<'a> IgnoredSinkPairs<'a> {
         }
         pairs.sort_by(|a, b| (a.source, a.sink).cmp(&(b.source, b.sink)));
 
-        let mut addable_sinks = FxHashSet::default();
-        for (_, edges) in graph.all_edges() {
-            for path in edges.iter().map(|edge| edge.path) {
-                addable_sinks.extend(path.added_taints.iter().map(|sink| sink.to_string()));
-                for (_, to) in &path.source_transforms {
-                    addable_sinks.extend(
-                        get_sinks_for_sources(to)
-                            .into_iter()
-                            .map(|sink| sink.to_string()),
-                    );
-                }
-            }
-        }
+        let addable_sinks: FxHashSet<_> =
+            graph.added_sinks().map(|sink| sink.to_string()).collect();
         let mut addable = vec![0; pairs.len().div_ceil(64)];
         for (bit, pair) in pairs.iter().enumerate() {
             if addable_sinks.contains(pair.sink) {
@@ -1446,6 +1379,7 @@ mod security_search_tests {
     use hakana_code_info::code_location::{FilePath, HPos};
     use hakana_code_info::data_flow::graph::{DataFlowGraph, GraphKind, WholeProgramKind};
     use hakana_code_info::data_flow::node::DataFlowNode;
+    use hakana_code_info::data_flow::node::DataFlowNodeId;
     use hakana_code_info::function_context::FunctionLikeIdentifier;
     use hakana_code_info::taint::SourceType;
 
@@ -1474,7 +1408,12 @@ mod security_search_tests {
         interner: &Interner,
     ) -> FxHashSet<DataFlowNodeId> {
         let program = graph.clone().into();
-        super::nodes_reaching_sinks(&SearchGraph::new(&program, interner, &Workers::new(1)))
+        let search_graph = SearchGraph::new(&program, true, interner, &Workers::new(4));
+        let ids = graph.vertices.keys();
+        let ids = ids.chain(graph.sources.keys()).chain(graph.sinks.keys());
+        ids.filter(|id| search_graph.reaches_sink(id))
+            .cloned()
+            .collect()
     }
 
     /// The search from these sources in this order.
@@ -1491,12 +1430,16 @@ mod security_search_tests {
         let program = graph.clone().into();
         super::find_paths_to_sinks(
             sources,
-            &SearchGraph::new(&program, interner, &Workers::new(threads)),
+            &SearchGraph::new(
+                &program,
+                prune_unreachable,
+                interner,
+                &Workers::new(threads),
+            ),
             config,
             new_issues,
             match_sinks,
             interner,
-            prune_unreachable,
             &FrontierExecutor::new(threads),
         );
     }
@@ -2639,7 +2582,7 @@ mod security_search_tests {
             let added = if addable { vec![SinkType::Sql] } else { vec![] };
             graph.add_path(&a, &b, PathKind::Default, added, vec![]);
             let program = graph.clone().into();
-            let search_graph = SearchGraph::new(&program, &interner, &Workers::new(1));
+            let search_graph = SearchGraph::new(&program, false, &interner, &Workers::new(1));
             let pairs = IgnoredSinkPairs::new(&config, &search_graph).unwrap();
             let state = |bits: Option<Vec<u64>>, sinks: Vec<SinkType>| {
                 let mut node = TaintedNode::from(graph.vertices.get(&a).unwrap());
@@ -2784,7 +2727,7 @@ mod security_search_tests {
         interner: &Interner,
     ) -> (Vec<Issue>, Vec<Vec<Arc<TaintedNode>>>) {
         let program = graph.clone().into();
-        let graph = &SearchGraph::new(&program, interner, &Workers::new(1));
+        let graph = &SearchGraph::new(&program, true, interner, &Workers::new(1));
         let ignored_pairs = IgnoredSinkPairs::new(config, graph);
         if let Some(ignored_pairs) = &ignored_pairs {
             sources = sources
@@ -2792,8 +2735,7 @@ mod security_search_tests {
                 .map(|source| ignored_pairs.with_source_file(source, interner))
                 .collect();
         }
-        let reachable = super::nodes_reaching_sinks(graph);
-        sources.retain(|source| reachable.contains(&reachability_id(&source.id)));
+        sources.retain(|source| graph.reaches_sink(&source.id));
         let uri_prefix_functions =
             hakana_code_info::data_flow::uri_prefix::resolve(graph.uri_prefix_returns);
         let mut visited = FxHashSet::default();
@@ -2814,7 +2756,6 @@ mod security_search_tests {
                     graph,
                     config,
                     &uri_prefix_functions,
-                    Some(&reachable),
                     ignored_pairs.as_ref(),
                     true,
                     interner,
@@ -3690,6 +3631,34 @@ mod security_search_tests {
             vec![graph]
         });
         assert_eq!(findings.len(), 1);
+    }
+
+    /// One sink that 9,001 nodes reach: more than two tasks of the backward search. Each of them
+    /// has a source, and one more source has no way to a sink.
+    #[test]
+    fn a_backward_search_of_many_tasks_keeps_each_node_that_reaches_a_sink() {
+        let mut interner = Interner::default();
+        let pos = position(&mut interner);
+        let mut graph = taint_graph();
+        let sink = sink_of(&mut graph, "sink", vec![SinkType::Sql], pos);
+        for index in 0..9001 {
+            let source = DataFlowNodeId::String(format!("source {index}"));
+            let source = header_source(&mut graph, source, pos);
+            let middle = DataFlowNodeId::String(format!("middle {index}"));
+            let middle = vertex(&mut graph, middle, pos);
+            edge(&mut graph, &source, &middle);
+            edge(&mut graph, &middle, &sink);
+        }
+        let lost = header_source(&mut graph, DataFlowNodeId::String("lost".into()), pos);
+        let end = vertex(&mut graph, DataFlowNodeId::String("end".into()), pos);
+        edge(&mut graph, &lost, &end);
+        let reaching = nodes_reaching_sinks(&graph, &interner);
+        assert_eq!(reaching.len(), 2 * 9001 + 1);
+        let config = Config::new("project".into(), FxHashSet::default());
+        for threads in [1, 3] {
+            let issues = find_tainted_data(&graph, &config, &interner, threads);
+            assert_eq!(issues.len(), 9001);
+        }
     }
 
     /// The same with two sinks: each function has one SQL sink and one HTML sink, the other way
