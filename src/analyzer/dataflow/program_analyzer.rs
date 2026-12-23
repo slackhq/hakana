@@ -759,7 +759,9 @@ fn get_child_nodes(
                 .specialized_calls
                 .clone_from(&generated_source.specialized_calls);
 
-            let mut new_path_types = generated_source.path_types.clone();
+            // Room for the path kinds so far and the new one, not for two times as many.
+            let mut new_path_types = Vec::with_capacity(generated_source.path_types.len() + 1);
+            new_path_types.extend_from_slice(&generated_source.path_types);
 
             new_path_types.push(match &path.kind {
                 PathKind::RemoveDictKey(_) => PathKind::Default,

@@ -131,7 +131,8 @@ impl DataFlowGraph {
             .entry(from_id.clone())
             .or_default()
             .entry(to_id.clone())
-            .or_default();
+            // Almost each edge has one path. An empty `Vec` would make room for four.
+            .or_insert_with(|| Vec::with_capacity(1));
         let path = DataFlowPath {
             kind: path_kind,
             added_taints,
@@ -403,5 +404,85 @@ impl DataFlowGraph {
                 _ => false,
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn id(name: &str) -> DataFlowNodeId {
+        DataFlowNodeId::String(name.into())
+    }
+
+    fn kinds(graph: &DataFlowGraph, from: &str, to: &str) -> Vec<PathKind> {
+        graph.forward_edges[&id(from)][&id(to)]
+            .iter()
+            .map(|path| path.kind.clone())
+            .collect()
+    }
+
+    #[test]
+    fn an_edge_of_a_whole_program_graph_keeps_each_distinct_path() {
+        let mut graph = DataFlowGraph::new(GraphKind::WholeProgram(WholeProgramKind::Taint));
+        let (a, b) = (id("a"), id("b"));
+
+        graph.add_path(&a, &b, PathKind::Default, vec![], vec![]);
+        assert_eq!(kinds(&graph, "a", "b"), [PathKind::Default]);
+        // One path does not get room for four.
+        assert!(graph.forward_edges[&a][&b].capacity() < 4);
+
+        // The same path again adds nothing. A second and a third path are kept, in order.
+        graph.add_path(&a, &b, PathKind::Default, vec![], vec![]);
+        graph.add_path(&a, &b, PathKind::Serialize, vec![], vec![]);
+        graph.add_path(&a, &b, PathKind::ScalarTypeGuard, vec![], vec![]);
+        graph.add_path(&a, &b, PathKind::Default, vec![SinkType::Sql], vec![]);
+        assert_eq!(
+            kinds(&graph, "a", "b"),
+            [
+                PathKind::Default,
+                PathKind::Serialize,
+                PathKind::ScalarTypeGuard,
+                PathKind::Default
+            ]
+        );
+        assert_eq!(graph.forward_edges[&a][&b][3].added_taints, [SinkType::Sql]);
+    }
+
+    #[test]
+    fn whole_program_graphs_merge_the_paths_of_an_edge() {
+        let kind = GraphKind::WholeProgram(WholeProgramKind::Taint);
+        let (a, b) = (id("a"), id("b"));
+        let mut graph = DataFlowGraph::new(kind);
+        graph.add_path(&a, &b, PathKind::Default, vec![], vec![]);
+        let mut other = DataFlowGraph::new(kind);
+        other.add_path(&a, &b, PathKind::Default, vec![], vec![]);
+        other.add_path(&a, &b, PathKind::Serialize, vec![], vec![]);
+        other.add_path(&a, &id("c"), PathKind::ScalarTypeGuard, vec![], vec![]);
+
+        graph.add_graph(other);
+        assert_eq!(
+            kinds(&graph, "a", "b"),
+            [PathKind::Default, PathKind::Serialize]
+        );
+        assert_eq!(kinds(&graph, "a", "c"), [PathKind::ScalarTypeGuard]);
+    }
+
+    #[test]
+    fn an_edge_of_a_function_body_graph_has_its_last_path_only() {
+        let (a, b) = (id("a"), id("b"));
+        let mut graph = DataFlowGraph::new(GraphKind::FunctionBody);
+        graph.add_path(&a, &b, PathKind::Default, vec![], vec![]);
+        graph.add_path(&a, &b, PathKind::Serialize, vec![], vec![]);
+        assert_eq!(kinds(&graph, "a", "b"), [PathKind::Serialize]);
+        assert!(graph.backward_edges[&b].contains(&a));
+
+        // A graph that is added replaces the path of an edge that the two graphs have.
+        let mut other = DataFlowGraph::new(GraphKind::FunctionBody);
+        other.add_path(&a, &b, PathKind::ScalarTypeGuard, vec![], vec![]);
+        other.add_path(&a, &id("c"), PathKind::Default, vec![], vec![]);
+        graph.add_graph(other);
+        assert_eq!(kinds(&graph, "a", "b"), [PathKind::ScalarTypeGuard]);
+        assert_eq!(kinds(&graph, "a", "c"), [PathKind::Default]);
     }
 }
