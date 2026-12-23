@@ -133,7 +133,7 @@ fn find_paths_to_sinks(
         hakana_code_info::data_flow::uri_prefix::resolve(&graph.uri_prefix_returns);
 
     for source in &sources {
-        seen_sources.insert(source.get_unique_source_id(interner));
+        seen_sources.insert(StateKey::new(source.get_unique_source_id(interner)));
     }
 
     let executor = FrontierExecutor::new(threads);
@@ -168,7 +168,7 @@ fn find_paths_to_sinks(
                             new_issues,
                             &mut report_states,
                             &mut |id, destination| {
-                                if seen_sources.insert(id) {
+                                if seen_sources.insert(StateKey::new(id)) {
                                     if let Some(pos) = &destination.pos {
                                         *file_nodes
                                             .entry((pos.file_path, pos.start_line))
@@ -198,13 +198,9 @@ fn find_paths_to_sinks(
                                 &mut expansion.issues,
                                 &mut expansion.report_states,
                                 &mut |id, destination| {
-                                    let shard = VisitedSet::shard_of(&id);
-                                    if !seen_sources.contains(shard, &id) {
-                                        expansion.destinations.push((
-                                            shard,
-                                            id,
-                                            Arc::new(destination),
-                                        ));
+                                    let key = StateKey::new(id);
+                                    if !seen_sources.contains(&key) {
+                                        expansion.destinations.push((key, Arc::new(destination)));
                                     }
                                 },
                             );
@@ -216,8 +212,8 @@ fn find_paths_to_sinks(
                             actual_source_count += expansion.source_count;
                             new_issues.extend(expansion.issues);
                             report_states.extend(expansion.report_states);
-                            for (shard, id, destination) in expansion.destinations {
-                                keys.push((shard, id));
+                            for (key, destination) in expansion.destinations {
+                                keys.push(key);
                                 destinations.push(destination);
                             }
                         }
@@ -281,6 +277,12 @@ fn find_paths_to_sinks(
     // Freeing the visited set and the last frontier (and through it each node
     // on a path to it) takes seconds on one core for a large program. Free them
     // on another thread, so that the caller can report the issues meanwhile.
+    #[cfg(any(test, debug_assertions))]
+    info!(
+        " - state ids: {} states, no two different ids with the same key",
+        seen_sources.checked_ids()
+    );
+
     #[cfg(not(target_arch = "wasm32"))]
     {
         let visited = (sources, seen_sources, sink_reachable);
@@ -361,24 +363,24 @@ impl FrontierExecutor {
 
     /// Adds the keys to the visited set in their order, and says for each one whether it
     /// was new. Each shard takes its own keys on a thread, in their order.
-    fn insert_visited(&self, visited: &mut VisitedSet, keys: Vec<(usize, String)>) -> Vec<bool> {
+    fn insert_visited(&self, visited: &mut VisitedSet, keys: Vec<StateKey>) -> Vec<bool> {
         let mut is_new = vec![false; keys.len()];
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(pool) = &self.pool {
             let mut by_shard = (0..VisitedSet::SHARDS)
                 .map(|_| Vec::new())
                 .collect::<Vec<_>>();
-            for (index, (shard, key)) in keys.into_iter().enumerate() {
-                by_shard[shard].push((index, key));
+            for (index, key) in keys.into_iter().enumerate() {
+                by_shard[key.shard()].push((index, key));
             }
             let accepted: Vec<Vec<usize>> = pool.install(|| {
                 visited
                     .shards
                     .par_iter_mut()
                     .zip(by_shard)
-                    .map(|(set, keys)| {
+                    .map(|(shard, keys)| {
                         keys.into_iter()
-                            .filter_map(|(index, key)| set.insert(key).then_some(index))
+                            .filter_map(|(index, key)| shard.insert(key).then_some(index))
                             .collect::<Vec<_>>()
                     })
                     .collect()
@@ -388,19 +390,100 @@ impl FrontierExecutor {
             }
             return is_new;
         }
-        for (index, (shard, key)) in keys.into_iter().enumerate() {
-            is_new[index] = visited.shards[shard].insert(key);
+        for (index, key) in keys.into_iter().enumerate() {
+            is_new[index] = visited.insert(key);
         }
         is_new
     }
 }
 
-/// The states that the forward traversal has seen, by `get_unique_source_id`. The set is
-/// split by a hash of the key, so that the keys of a batch can go in on several threads.
-/// Whether a key is new depends only on the earlier keys of its own shard, so the result
-/// is the same as with one set, when each shard takes its keys in frontier order.
+/// The key of a state in the visited set: a 128-bit hash of its id (`get_unique_source_id`).
+/// A large program has millions of states, and their ids are hundreds of bytes each, so the
+/// set keeps the hashes and not the ids.
+///
+/// The hash is two SipHash values of the id, each with its own prefix byte. The search
+/// assumes that the two values are independent, so that two different ids get the same key
+/// with a probability of about 2^-128. If two ids did share a key, the search would take the
+/// second state for one that it has seen, and would not follow it. The keys do not depend on
+/// the run, so such a pair would be the same on each run. Debug builds and tests keep the
+/// ids too, and stop if two different ids share a key.
+struct StateKey {
+    hash: u128,
+    #[cfg(any(test, debug_assertions))]
+    id: String,
+}
+
+impl StateKey {
+    fn new(id: String) -> Self {
+        let half = |prefix: u8| {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            prefix.hash(&mut hasher);
+            id.hash(&mut hasher);
+            hasher.finish()
+        };
+        let hash = (u128::from(half(0)) << 64) | u128::from(half(1));
+        Self {
+            hash,
+            #[cfg(any(test, debug_assertions))]
+            id,
+        }
+    }
+
+    /// The shard of the key: bits of its high half. The sets hash the whole key again for
+    /// their buckets.
+    fn shard(&self) -> usize {
+        ((self.hash >> 64) as usize) % VisitedSet::SHARDS
+    }
+}
+
+#[derive(Default)]
+struct VisitedShard {
+    keys: FxHashSet<u128>,
+    /// Debug builds and tests only: the id of each key.
+    #[cfg(any(test, debug_assertions))]
+    ids: FxHashMap<u128, String>,
+}
+
+impl VisitedShard {
+    fn contains(&self, key: &StateKey) -> bool {
+        let seen = self.keys.contains(&key.hash);
+        #[cfg(any(test, debug_assertions))]
+        if seen {
+            self.check(key);
+        }
+        seen
+    }
+
+    fn insert(&mut self, key: StateKey) -> bool {
+        let is_new = self.keys.insert(key.hash);
+        #[cfg(any(test, debug_assertions))]
+        if is_new {
+            self.ids.insert(key.hash, key.id);
+        } else {
+            self.check(&key);
+        }
+        is_new
+    }
+
+    /// Stops if the key is in the set for a different id.
+    #[cfg(any(test, debug_assertions))]
+    fn check(&self, key: &StateKey) {
+        let seen = self.ids.get(&key.hash);
+        assert!(
+            seen == Some(&key.id),
+            "two state ids have the same key {:032x}: {seen:?} and {:?}",
+            key.hash,
+            key.id
+        );
+    }
+}
+
+/// The states that the forward traversal has seen, by their keys. The set is split by bits
+/// of the key, so that the keys of a batch can go in on several threads. Whether a key is
+/// new depends only on the earlier keys of its own shard, so the result is the same as with
+/// one set, when each shard takes its keys in frontier order.
 struct VisitedSet {
-    shards: Vec<FxHashSet<String>>,
+    shards: Vec<VisitedShard>,
 }
 
 impl VisitedSet {
@@ -408,31 +491,28 @@ impl VisitedSet {
 
     fn new() -> Self {
         Self {
-            shards: (0..Self::SHARDS).map(|_| FxHashSet::default()).collect(),
+            shards: (0..Self::SHARDS).map(|_| VisitedShard::default()).collect(),
         }
     }
 
-    fn shard_of(key: &str) -> usize {
-        let mut hasher = rustc_hash::FxHasher::default();
-        key.hash(&mut hasher);
-        // Bits that the sets themselves do not use: they take their bucket from the
-        // lowest bits of the same hash, and their control bytes from the highest.
-        ((hasher.finish() >> 32) as usize) % Self::SHARDS
+    fn contains(&self, key: &StateKey) -> bool {
+        self.shards[key.shard()].contains(key)
     }
 
-    fn contains(&self, shard: usize, key: &str) -> bool {
-        self.shards[shard].contains(key)
+    fn insert(&mut self, key: StateKey) -> bool {
+        self.shards[key.shard()].insert(key)
     }
 
-    fn insert(&mut self, key: String) -> bool {
-        let shard = Self::shard_of(&key);
-        self.shards[shard].insert(key)
+    /// Debug builds and tests only: the number of states whose ids the set has checked.
+    #[cfg(any(test, debug_assertions))]
+    fn checked_ids(&self) -> usize {
+        self.shards.iter().map(|shard| shard.ids.len()).sum()
     }
 }
 
 #[derive(Default)]
 struct Expansion {
-    destinations: Vec<(usize, String, Arc<TaintedNode>)>,
+    destinations: Vec<(StateKey, Arc<TaintedNode>)>,
     issues: Vec<Issue>,
     report_states: Vec<String>,
     source_count: usize,
@@ -1318,6 +1398,47 @@ mod security_search_tests {
             },
         });
         id
+    }
+
+    #[test]
+    fn the_visited_set_takes_each_id_once_and_stops_at_two_ids_with_one_key() {
+        let mut visited = VisitedSet::new();
+        let ids: Vec<String> = (0..10_000)
+            .map(|i| format!("node-{i}|path|-Sql|"))
+            .collect();
+        for id in &ids {
+            assert!(!visited.contains(&StateKey::new(id.clone())));
+            assert!(visited.insert(StateKey::new(id.clone())));
+        }
+        for id in &ids {
+            assert!(visited.contains(&StateKey::new(id.clone())));
+            assert!(!visited.insert(StateKey::new(id.clone())));
+        }
+        assert_eq!(visited.checked_ids(), ids.len());
+        // The ids go to more than one shard, and a key does not depend on the run.
+        let used = visited
+            .shards
+            .iter()
+            .filter(|shard| !shard.keys.is_empty())
+            .count();
+        assert!(used > VisitedSet::SHARDS / 2, "{used} shards");
+        assert_eq!(
+            StateKey::new("a".into()).hash,
+            StateKey::new("a".into()).hash
+        );
+        assert_ne!(
+            StateKey::new("a".into()).hash,
+            StateKey::new("b".into()).hash
+        );
+
+        // A second id with the key of the first one: the check stops the search.
+        let forged = StateKey {
+            hash: StateKey::new(ids[0].clone()).hash,
+            id: "another id".into(),
+        };
+        let stopped =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| visited.contains(&forged)));
+        assert!(stopped.is_err());
     }
 
     #[test]
