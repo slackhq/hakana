@@ -183,8 +183,14 @@ fn find_paths_to_sinks(
                     // Bound speculative expansion to a batch rather than buffering
                     // the entire next frontier. The visited set is read-only while
                     // workers run, then updated in original source/edge order.
-                    for batch in sources.chunks(FRONTIER_BATCH_PER_WORKER * executor.workers()) {
-                        let expansions = executor.expand(batch, |source| {
+                    let batch_size = FRONTIER_BATCH_PER_WORKER * executor.workers();
+                    let mut rest = sources.into_iter();
+                    loop {
+                        let batch: Vec<Arc<TaintedNode>> = rest.by_ref().take(batch_size).collect();
+                        if batch.is_empty() {
+                            break;
+                        }
+                        let expansions = executor.expand(&batch, |source| {
                             let mut expansion = Expansion::default();
                             expansion.source_count = expand_source(
                                 source.clone(),
@@ -232,6 +238,16 @@ fn find_paths_to_sinks(
                                 new_sources.push(destination);
                             }
                         }
+                        // The nodes of this batch are done, and the new nodes keep short
+                        // copies of them. Free them now, on the workers: a frontier can
+                        // have millions of nodes, and the next one grows meanwhile.
+                        executor.free(batch);
+                        #[cfg(test)]
+                        BATCH_FREED.with(|hook| {
+                            if let Some(hook) = hook.borrow_mut().as_mut() {
+                                hook();
+                            }
+                        });
                     }
                 }
 
@@ -293,6 +309,9 @@ fn find_paths_to_sinks(
 thread_local! {
     /// Tests only: when set, the new frontier of each traversal step, in order.
     static FRONTIER_LOG: std::cell::RefCell<Option<Vec<Vec<Arc<TaintedNode>>>>> =
+        std::cell::RefCell::new(None);
+    /// Tests only: when set, called each time the nodes of a parallel batch are freed.
+    static BATCH_FREED: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
         std::cell::RefCell::new(None);
 }
 
@@ -357,6 +376,16 @@ impl FrontierExecutor {
             return pool.install(|| sources.par_iter().map(expand).collect());
         }
         sources.iter().map(expand).collect()
+    }
+
+    /// Frees the nodes of a batch that is done, on the workers.
+    fn free(&self, batch: Vec<Arc<TaintedNode>>) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(pool) = &self.pool {
+            pool.install(|| batch.into_par_iter().for_each(drop));
+            return;
+        }
+        drop(batch);
     }
 
     /// Adds the keys to the visited set in their order, and says for each one whether it
@@ -3035,5 +3064,69 @@ mod security_search_tests {
         assert_eq!(before.path_types, [PathKind::Default]);
         assert!(before.taint_sinks.is_empty());
         assert!(before.specialized_calls.is_empty());
+    }
+
+    #[test]
+    fn the_nodes_of_a_batch_are_freed_when_the_batch_is_done() {
+        let mut interner = Interner::default();
+        let pos = position(&mut interner);
+        let mut graph = DataFlowGraph::new(GraphKind::WholeProgram(WholeProgramKind::Taint));
+        let join = vertex(&mut graph, DataFlowNodeId::String("join".into()), pos);
+        let sink = add_sink(&mut graph, "html", SinkType::HtmlTag, pos);
+        graph.add_path(&join, &sink, PathKind::Default, vec![], vec![]);
+        // Three batches of two workers. Each source has its own vertex before `join`, so that
+        // the first step makes a new node for each source.
+        let threads = 2;
+        let count = 3 * usize::from(threads) * FRONTIER_BATCH_PER_WORKER;
+        let mut sources = vec![];
+        for i in 0..count {
+            let source = add_source(
+                &mut graph,
+                &format!("request-{i}"),
+                vec![SourceType::UriRequestHeader],
+                pos,
+            );
+            let own = vertex(&mut graph, DataFlowNodeId::String(format!("own-{i}")), pos);
+            graph.add_path(&source.id, &own, PathKind::Default, vec![], vec![]);
+            graph.add_path(&own, &join, PathKind::Default, vec![], vec![]);
+            sources.push(source);
+        }
+        let first = Arc::downgrade(&sources[0]);
+        let last = Arc::downgrade(&sources[count - 1]);
+        assert!(first.upgrade().is_some() && last.upgrade().is_some());
+
+        // No frontier log: it would keep the nodes. At each batch: is the first node of the
+        // first batch freed, and is the last node of the last batch still there?
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(vec![]));
+        let record = seen.clone();
+        BATCH_FREED.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                record
+                    .borrow_mut()
+                    .push((first.upgrade().is_none(), last.upgrade().is_some()));
+            }));
+        });
+        let config = Config::new("project".into(), FxHashSet::default());
+        let mut issues = vec![];
+        find_paths_to_sinks(
+            sources,
+            &graph,
+            &config,
+            &mut issues,
+            true,
+            &interner,
+            true,
+            threads,
+        );
+        BATCH_FREED.with(|hook| *hook.borrow_mut() = None);
+
+        let seen = seen.borrow();
+        // After the first batch of the first step, its nodes are freed, and the last batch
+        // still waits. After the third batch, each source is freed.
+        assert_eq!(seen[..3], [(true, true), (true, true), (true, false)]);
+        // The search went on after the sources, and found the path of the first source.
+        assert!(seen.len() > 3);
+        assert_eq!(issues.len(), 1);
+        assert!(issues[0].description.contains("request-0 ("));
     }
 }
