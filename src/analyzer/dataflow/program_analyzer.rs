@@ -621,6 +621,9 @@ fn get_child_nodes(
             }
         }
 
+        // The step before each new node in its trace, made when the first new node needs it.
+        let mut trace_parent: Option<Arc<TaintedNode>> = None;
+
         for (to_id, path) in forward_edges
             .iter()
             .flat_map(|(to_id, paths)| paths.iter().map(move |path| (to_id, path)))
@@ -750,7 +753,11 @@ fn get_child_nodes(
 
             let mut new_destination = TaintedNode::from(destination_node);
 
-            new_destination.previous = Some(generated_source.clone());
+            new_destination.previous = Some(
+                trace_parent
+                    .get_or_insert_with(|| Arc::new(trace_step(generated_source)))
+                    .clone(),
+            );
             new_destination.taint_sinks.clone_from(&new_taints);
             if !transformed_sources.is_empty() {
                 new_destination.taint_sources = transformed_sources;
@@ -843,6 +850,27 @@ fn get_child_nodes(
             // visited check, including for paths merged in an earlier batch.
             visit(source_id, new_destination);
         }
+    }
+}
+
+/// `node` as a step in the trace of the nodes after it. The nodes after a node read only
+/// these parts of it: its label, its position and its last path kind (`get_trace`), its
+/// source kinds (`get_taint_sources`), and its position (`allow_data_from_source_in_file`).
+/// The other search state of a node (all its path kinds, its sink kinds, its specialized
+/// calls, its ignored pairs) is read only while the node itself is expanded. So the nodes
+/// after it keep this copy, and the node is freed with its frontier: otherwise each state
+/// would stay in memory, with a list of path kinds as long as its path, until the search ends.
+fn trace_step(node: &TaintedNode) -> TaintedNode {
+    TaintedNode {
+        id: node.id.clone(),
+        pos: node.pos.clone(),
+        is_specialized: node.is_specialized,
+        taint_sources: node.taint_sources.clone(),
+        taint_sinks: vec![],
+        previous: node.previous.clone(),
+        path_types: node.path_types.last().cloned().into_iter().collect(),
+        specialized_calls: FxHashMap::default(),
+        ignored_sink_pairs: None,
     }
 }
 
@@ -2906,5 +2934,106 @@ mod security_search_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn short_copies_give_the_same_traces_and_source_kinds_as_full_nodes() {
+        let mut interner = Interner::default();
+        let config = config_ignoring_sink_files(
+            r#"{"NonUriRequestHeader -> HtmlTag":["reviewed.hack"]}"#,
+            &mut interner,
+        );
+        let pos = position(&mut interner);
+        let assignment = PathKind::ArrayAssignment(ArrayDataKind::ArrayValue, "f".into());
+        let fetch = PathKind::ArrayFetch(ArrayDataKind::ArrayValue, "f".into());
+        // A chain of five steps: label, file, the path kind of the edge to it, and its own
+        // source kinds. The source kind of the third step is a transformed one.
+        let steps = [
+            ("source", "a.hack", None, vec![SourceType::UriRequestHeader]),
+            ("assigned", "b.hack", Some(assignment), vec![]),
+            (
+                "fetched",
+                "reviewed.hack",
+                Some(fetch),
+                vec![SourceType::NonUriRequestHeader],
+            ),
+            ("returned", "c.hack", Some(PathKind::Default), vec![]),
+            ("sink", "d.hack", Some(PathKind::Serialize), vec![]),
+        ];
+        let pairs = [
+            (SourceType::NonUriRequestHeader, SinkType::HtmlTag),
+            (SourceType::UriRequestHeader, SinkType::Sql),
+        ];
+        let mut full: Option<Arc<TaintedNode>> = None;
+        let mut short: Option<Arc<TaintedNode>> = None;
+        let mut path_types = vec![];
+        for (name, file, kind, sources) in steps {
+            path_types.extend(kind);
+            let node = TaintedNode {
+                id: DataFlowNodeId::String(name.into()),
+                pos: Some(Arc::new(in_file(&mut interner, file))),
+                is_specialized: false,
+                taint_sources: sources,
+                taint_sinks: vec![SinkType::HtmlTag, SinkType::Sql],
+                previous: None,
+                path_types: path_types.clone(),
+                specialized_calls: FxHashMap::from_iter([(
+                    (pos.file_path, 10),
+                    FxHashSet::from_iter([DataFlowNodeId::String(name.into())]),
+                )]),
+                ignored_sink_pairs: None,
+            };
+            // The reference: each node points at the full node before it.
+            let full_node = Arc::new(TaintedNode {
+                previous: full.clone(),
+                ..node.clone()
+            });
+            // As the search does it: each node points at the short copy of the node before it.
+            let short_node = Arc::new(TaintedNode {
+                previous: short
+                    .as_ref()
+                    .map(|previous| Arc::new(trace_step(previous))),
+                ..node
+            });
+            assert_eq!(
+                short_node.get_trace(&interner, "project"),
+                full_node.get_trace(&interner, "project")
+            );
+            assert_eq!(
+                short_node.get_taint_sources(),
+                full_node.get_taint_sources()
+            );
+            assert_eq!(
+                short_node.get_unique_source_id(&interner),
+                full_node.get_unique_source_id(&interner)
+            );
+            for (source, sink) in &pairs {
+                assert_eq!(
+                    config.allow_data_from_source_in_file(source, sink, &short_node, &interner),
+                    config.allow_data_from_source_in_file(source, sink, &full_node, &interner),
+                    "{name}: {source} -> {sink}"
+                );
+            }
+            full = Some(full_node);
+            short = Some(short_node);
+        }
+
+        let last = short.unwrap();
+        // The trace has the five steps, and the last source kinds are the transformed ones.
+        assert_eq!(
+            last.get_trace(&interner, "project").matches("-->").count(),
+            4
+        );
+        assert_eq!(
+            last.get_taint_sources(),
+            &vec![SourceType::NonUriRequestHeader]
+        );
+        // The path passed reviewed.hack, and the check of the files finds it in a short copy.
+        assert!(!config.allow_data_from_source_in_file(&pairs[0].0, &pairs[0].1, &last, &interner));
+        // The step before the last node has its last path kind only, and no other search state.
+        let before = last.previous.as_ref().unwrap();
+        assert_eq!(before.path_types, [PathKind::Default]);
+        assert!(before.taint_sinks.is_empty());
+        assert!(before.specialized_calls.is_empty());
     }
 }
