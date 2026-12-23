@@ -17,10 +17,12 @@ use hakana_code_info::taint::{SinkType, get_sinks_for_sources};
 use hakana_str::Interner;
 use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 use std::hash::{Hash, Hasher};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
 /// No node: the end of a list.
 pub(super) const NONE: u32 = u32::MAX;
+/// The distance of a node from which no path reaches a sink.
+pub(super) const UNREACHED: u8 = u8::MAX;
 
 /// The node numbers are given out in this many independent ranges.
 const SHARDS: usize = 256;
@@ -59,6 +61,8 @@ pub(super) struct Edge<'g> {
     /// The kind is part of the state of a path (`is_in_state`).
     pub is_in_state: bool,
     pub is_to_sink: bool,
+    /// See `distances_to_sinks`. 0 if the graph has all edges.
+    pub distance: u8,
     /// The path adds, removes or transforms taints.
     pub changes_taints: bool,
 }
@@ -78,8 +82,8 @@ pub(super) struct SearchGraph<'g> {
     /// For each file of a call, its position in the order of their names.
     file_positions: FxHashMap<FilePath, u32>,
     blocks: Vec<Block<'g>>,
-    /// For each general node, whether it reaches a sink. `None` if the graph has all edges.
-    reaches_sink: Option<Vec<bool>>,
+    /// For each general node, see `distances_to_sinks`. `None` if the graph has all edges.
+    distances: Option<Vec<u8>>,
 }
 
 /// A call: the position of its file in the order of their names, and its offset in the file.
@@ -239,8 +243,8 @@ impl<'g> SearchGraph<'g> {
         let general: Vec<u32> = general.into_iter().map(AtomicU32::into_inner).collect();
         let (calls, edges): (Vec<_>, Vec<_>) = read.into_iter().unzip();
 
-        let reaches_sink = to_sinks
-            .then(|| nodes_reaching_sinks(&edges, &general, sinks.keys().copied(), workers));
+        let distances =
+            to_sinks.then(|| distances_to_sinks(&edges, &general, sinks.keys().copied(), workers));
         let blocks = workers.map(transpose(edges), |block, lists| {
             Block::new(
                 block,
@@ -248,7 +252,7 @@ impl<'g> SearchGraph<'g> {
                 &nodes,
                 &sinks,
                 &general,
-                reaches_sink.as_deref(),
+                distances.as_deref(),
                 interner,
             )
         });
@@ -260,7 +264,7 @@ impl<'g> SearchGraph<'g> {
             calls: vec![],
             file_positions,
             blocks,
-            reaches_sink,
+            distances,
         };
         graph.calls = workers.map(transpose(calls), |_, lists: Vec<Vec<TaskCall>>| {
             let mut calls: FxHashMap<u32, Calls> = FxHashMap::default();
@@ -298,9 +302,9 @@ impl<'g> SearchGraph<'g> {
     /// Whether a path from this node can reach a sink. True for each node if the graph has all
     /// edges.
     pub fn reaches_sink(&self, number: u32) -> bool {
-        self.reaches_sink
+        self.distances
             .as_ref()
-            .is_none_or(|reaches_sink| reaches_sink[self.general(number) as usize])
+            .is_none_or(|distances| distances[self.general(number) as usize] != UNREACHED)
     }
 
     pub fn edges(&self, number: u32) -> &[Edge<'g>] {
@@ -581,15 +585,20 @@ fn read_task<'g>(
     (calls, edges)
 }
 
-/// For each general node, whether it reaches a sink. This does not look at the calls, the fields or
-/// the sanitizers of a path, so it is true for each node from which the forward search can reach a
-/// sink: to leave out the others cannot lose a finding.
-fn nodes_reaching_sinks(
+/// For each general node, a number of steps that a path from it needs at least to reach a sink, or
+/// `UNREACHED` if no path does.
+///
+/// Each step of the forward search takes one edge that is not an aggregate. Before it, the search can
+/// go from a node to the same node in the context of a call, or back, but these have one general
+/// node. So a path of the search with n steps gives a walk with n edges between general nodes here,
+/// whatever its fields, sanitizers and calls, and no walk to a sink is shorter than the number that
+/// this breadth-first search gives. The path can need more steps than that, never fewer.
+fn distances_to_sinks(
     edges: &[Vec<Vec<RawEdge>>],
     general: &[u32],
     sinks: impl Iterator<Item = u32>,
     workers: &Workers,
-) -> Vec<bool> {
+) -> Vec<u8> {
     let count = general.len();
     let lists: Vec<&[RawEdge]> = edges.iter().flatten().map(Vec::as_slice).collect();
     let edge_count: usize = lists.iter().map(|list| list.len()).sum();
@@ -629,11 +638,20 @@ fn nodes_reaching_sinks(
         }
     });
 
-    let reached: Vec<AtomicBool> = (0..count).map(|_| AtomicBool::new(false)).collect();
-    let is_new = |node: &u32| !reached[*node as usize].swap(true, Ordering::Relaxed);
+    let distances: Vec<AtomicU8> = (0..count).map(|_| AtomicU8::new(UNREACHED)).collect();
+    // The nodes of one round have one distance, so it does not matter which worker is the first.
+    let is_new = |node: &u32, distance: u8| {
+        let known = &distances[*node as usize];
+        known.load(Ordering::Relaxed) == UNREACHED
+            && known.swap(distance, Ordering::Relaxed) == UNREACHED
+    };
     let sinks = sinks.map(|sink| general[sink as usize]);
-    let mut frontier: Vec<u32> = sinks.filter(is_new).collect();
+    let mut frontier: Vec<u32> = sinks.filter(|node| is_new(node, 0)).collect();
+    let mut distance = 0;
     while !frontier.is_empty() {
+        // A larger distance counts as 254. The search has at most 255 steps, so at most 254 are
+        // left after a step, and no state is left out because of this.
+        distance = (distance + 1).min(UNREACHED - 1);
         let next = workers.map(frontier.chunks(4096).collect(), |_, nodes: &[u32]| {
             let mut next = vec![];
             for node in nodes {
@@ -643,14 +661,14 @@ fn nodes_reaching_sinks(
                 next.extend(
                     origins
                         .map(|from| from.load(Ordering::Relaxed))
-                        .filter(is_new),
+                        .filter(|node| is_new(node, distance)),
                 );
             }
             next
         });
         frontier = next.into_iter().flatten().collect();
     }
-    reached.into_iter().map(AtomicBool::into_inner).collect()
+    distances.into_iter().map(AtomicU8::into_inner).collect()
 }
 
 impl<'g> Block<'g> {
@@ -660,18 +678,19 @@ impl<'g> Block<'g> {
         nodes: &[Option<&DataFlowNode>],
         sinks: &FxHashMap<u32, &DataFlowNode>,
         general: &[u32],
-        reaches_sink: Option<&[bool]>,
+        distances: Option<&[u8]>,
         interner: &Interner,
     ) -> Self {
         let first = block << BLOCK_BITS;
         let size = (general.len() - first).min(1 << BLOCK_BITS);
         // To a sink, no path takes an aggregate edge. A query reports at each node that has an
         // edge, also one that no path takes.
+        let distance_of = |edge: &RawEdge| {
+            distances.map_or(0, |distances| distances[general[edge.to as usize] as usize])
+        };
         let is_kept = |edge: &&RawEdge| {
-            reaches_sink.is_none_or(|reaches_sink| {
-                reaches_sink[general[edge.to as usize] as usize]
-                    && edge.path.kind != PathKind::Aggregate
-            })
+            distances.is_none()
+                || (distance_of(edge) != UNREACHED && edge.path.kind != PathKind::Aggregate)
         };
         let kept = || lists.iter().flatten().filter(is_kept);
         // First count the edges of each node, then put each one at the next free position of its
@@ -723,7 +742,7 @@ impl<'g> Block<'g> {
                 if !is_known {
                     let has_node = nodes[edge.to as usize].is_some();
                     let is_to_sink = sinks.contains_key(&edge.to);
-                    edges.push(Edge::new(edge, has_node, is_to_sink));
+                    edges.push(Edge::new(edge, has_node, is_to_sink, distance_of(edge)));
                 }
             }
             sort_edges(&mut edges[start..], nodes, interner);
@@ -751,7 +770,7 @@ fn sort_edges(edges: &mut [Edge], nodes: &[Option<&DataFlowNode>], interner: &In
 }
 
 impl<'g> Edge<'g> {
-    fn new(edge: &RawEdge<'g>, has_node: bool, is_to_sink: bool) -> Self {
+    fn new(edge: &RawEdge<'g>, has_node: bool, is_to_sink: bool, distance: u8) -> Self {
         let path = edge.path;
         Self {
             path,
@@ -763,6 +782,7 @@ impl<'g> Edge<'g> {
             },
             is_in_state: is_in_state(&path.kind),
             is_to_sink,
+            distance,
             changes_taints: !(path.added_taints.is_empty()
                 && path.removed_taints.is_empty()
                 && path.source_transforms.is_empty()),

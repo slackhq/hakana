@@ -1,7 +1,7 @@
 //! The forward search over the graph of a whole program: from each source, along the paths that
 //! the rules allow, to the sinks.
 
-use super::search_graph::{Call, Edge, NONE, SearchGraph, Step};
+use super::search_graph::{Call, Edge, NONE, SearchGraph, Step, UNREACHED};
 use super::workers::Workers;
 use crate::config::Config;
 use hakana_code_info::code_location::FilePath;
@@ -470,6 +470,9 @@ pub(super) struct Search<'g> {
     /// Report each source that reaches a sink of its kinds. Otherwise report each data source
     /// that reaches its target.
     match_sinks: bool,
+    /// Do not follow a state that needs more steps to a sink than the search has left. Always,
+    /// except in the check of debug builds and tests that this loses no finding.
+    pub leave_out_far_states: bool,
     sinks: Sinks,
     ignored_pairs: Option<IgnoredPairs>,
     uri_prefix_functions: FxHashSet<FunctionLikeIdentifier>,
@@ -513,6 +516,7 @@ impl<'g> Search<'g> {
             interner,
             workers,
             match_sinks,
+            leave_out_far_states: true,
             sinks,
             ignored_pairs,
             uri_prefix_functions,
@@ -554,7 +558,13 @@ impl<'g> Search<'g> {
 
         let mut issues = vec![];
         let mut reports = vec![];
-        for _ in 0..max_depth {
+        for depth in 0..max_depth {
+            // The steps that the search takes after this one.
+            let steps_left = if self.leave_out_far_states {
+                max_depth - 1 - depth
+            } else {
+                UNREACHED
+            };
             if frontier.iter().all(Vec::is_empty) {
                 break;
             }
@@ -567,7 +577,7 @@ impl<'g> Search<'g> {
                 let mut expansions = self.workers.map(batch.to_vec(), |_, nodes| {
                     let mut expansion = Expansion::default();
                     for live in nodes {
-                        self.expand(live, &visited, &mut expansion);
+                        self.expand(live, steps_left, &visited, &mut expansion);
                     }
                     expansion
                 });
@@ -661,20 +671,40 @@ impl<'g> Search<'g> {
     }
 
     /// Takes the next steps of a state.
-    fn expand(&self, live: &Live, visited: &Visited, expansion: &mut Expansion<'g>) {
+    fn expand(
+        &self,
+        live: &Live,
+        steps_left: u8,
+        visited: &Visited,
+        expansion: &mut Expansion<'g>,
+    ) {
         let graph = self.graph;
-        self.expand_at(live.node, live, live.calls.as_ref(), visited, expansion);
+        self.expand_at(
+            live.node,
+            live,
+            live.calls.as_ref(),
+            steps_left,
+            visited,
+            expansion,
+        );
 
         // The same node in the context of a call, or without it.
         let general = graph.general(live.node);
         if !live.is_source && self.is_specialized(live.node) {
             let calls = OpenCalls::with(live.calls.as_ref(), (self.call(live.node), general));
-            self.expand_at(general, live, calls.as_ref(), visited, expansion);
+            self.expand_at(
+                general,
+                live,
+                calls.as_ref(),
+                steps_left,
+                visited,
+                expansion,
+            );
         } else if graph.has_specializations(live.node) {
             match &live.calls {
                 None => {
                     for node in graph.specializations(live.node) {
-                        self.expand_at(node, live, None, visited, expansion);
+                        self.expand_at(node, live, None, steps_left, visited, expansion);
                     }
                 }
                 Some(open) => {
@@ -686,7 +716,14 @@ impl<'g> Search<'g> {
                         last = Some(*call);
                         if let Some(node) = graph.in_call(live.node, *call, true) {
                             let calls = open.without(*call);
-                            self.expand_at(node, live, calls.as_ref(), visited, expansion);
+                            self.expand_at(
+                                node,
+                                live,
+                                calls.as_ref(),
+                                steps_left,
+                                visited,
+                                expansion,
+                            );
                         }
                     }
                 }
@@ -696,7 +733,7 @@ impl<'g> Search<'g> {
                 if *entry == live.node
                     && let Some(node) = graph.in_call(live.node, *call, false)
                 {
-                    self.expand_at(node, live, Some(open), visited, expansion);
+                    self.expand_at(node, live, Some(open), steps_left, visited, expansion);
                 }
             }
         }
@@ -728,6 +765,7 @@ impl<'g> Search<'g> {
         number: u32,
         live: &Live,
         calls: Option<&Arc<OpenCalls>>,
+        steps_left: u8,
         visited: &Visited,
         expansion: &mut Expansion<'g>,
     ) {
@@ -740,6 +778,12 @@ impl<'g> Search<'g> {
             self.report_target(number, live, expansion);
         }
         for edge in edges {
+            // Such a state reports nothing in the steps that are left. A later path to the same
+            // state has fewer steps left, so it is left out too, and each state that is not left
+            // out still has the same first path to it.
+            if edge.distance > steps_left {
+                continue;
+            }
             let Some(receivers) = self.allows(edge, live) else {
                 continue;
             };
@@ -794,6 +838,10 @@ impl<'g> Search<'g> {
                 && let Some(sink) = self.graph.sink(edge.to)
             {
                 self.report_sinks(number, live, calls, edge, sink, &mut next, expansion);
+            }
+            if steps_left == 0 {
+                // Nothing reads the states after the last step.
+                continue;
             }
             if let (Some(pairs), Some(bits)) = (&self.ignored_pairs, &next.ignored) {
                 let kept = pairs.relevant(next.sinks.names(), bits.to_vec());
@@ -1587,15 +1635,21 @@ mod tests {
             })
             .collect();
         let functions = uri_prefix::resolve(&program.uri_prefix_returns);
-        let search = Search::new(
-            &numbered,
-            functions,
-            config,
-            interner,
-            &workers,
-            match_sinks,
-        );
-        let issues = search.run(&order);
+        let search = |leave_out_far_states: bool| {
+            let functions = functions.clone();
+            let mut search = Search::new(
+                &numbered,
+                functions,
+                config,
+                interner,
+                &workers,
+                match_sinks,
+            );
+            search.leave_out_far_states = leave_out_far_states;
+            search.run(&order)
+        };
+        let issues = search(true);
+        assert_eq!(issues, search(false), "a state was left out too early");
         let expected = reference_search::run(sources, graph, config, interner, match_sinks, prune);
         assert_eq!(issues, expected, "not the findings of the reference search");
         issues
@@ -1913,6 +1967,12 @@ mod tests {
             let number = source.map_or_else(position, |(number, _)| *number as usize);
             numbered.reaches_sink(number as u32)
         };
+        let distance = |id: &DataFlowNodeId| {
+            let is_it = |edge: &&Edge| numbered.node(edge.to).unwrap().id == *id;
+            numbered.all_edges().find(is_it).map(|edge| edge.distance)
+        };
+        assert_eq!(distance(&data), Some(1));
+        assert_eq!(distance(&sink), Some(0));
         assert!(reaches_sink(&source));
         assert!(reaches_sink(&sink));
         assert!(!reaches_sink(&dead));
@@ -3300,6 +3360,103 @@ mod tests {
         let files = super::super::search_graph::files(&graph, &Workers::new(1));
         assert!(files.contains(&source_pos.file_path));
         assert!(files.contains(&other_pos.file_path));
+    }
+
+    /// The shortest way to the sink goes into a function at a call, and out of it at the same
+    /// call. Each of these two changes of the node is free, so the search needs as many steps as
+    /// there are edges.
+    #[test]
+    fn a_state_is_left_out_only_if_it_is_too_far_from_each_sink() {
+        let mut interner = Interner::default();
+        let pos = position(&mut interner);
+        let call = HPos {
+            start_offset: 7,
+            ..pos
+        };
+        let function = FunctionLikeIdentifier::Function(interner.intern("f".into()));
+        let mut graph = DataFlowGraph::new(GraphKind::WholeProgram(WholeProgramKind::Taint));
+        let header = vec![SourceType::UriRequestHeader];
+        let source = add_source(&mut graph, "source", header, pos).id;
+        let mut add = |node: DataFlowNode| {
+            graph.add_node(node.clone());
+            node.id
+        };
+        let argument_at_call = add(DataFlowNode::get_for_method_argument(
+            &function,
+            0,
+            Some(pos),
+            Some(call),
+        ));
+        let argument = add(DataFlowNode::get_for_method_argument(
+            &function,
+            0,
+            Some(pos),
+            None,
+        ));
+        let result_at_call = add(DataFlowNode::get_for_method_return(
+            &function,
+            Some(pos),
+            Some(call),
+        ));
+        let result = add(DataFlowNode::get_for_method_return(
+            &function,
+            Some(pos),
+            None,
+        ));
+        let sink = add_sink(&mut graph, "sink", SinkType::Sql, pos);
+        for (from, to) in [
+            (&source, &argument_at_call),
+            (&argument, &result),
+            (&result_at_call, &sink),
+        ] {
+            graph.add_path(from, to, PathKind::Default, vec![], vec![]);
+        }
+        let mut config = Config::new("project".into(), FxHashSet::default());
+        let program = ProgramGraph::from(graph);
+        for (max_depth, count) in [(2, 0), (3, 1), (4, 1), (255, 1)] {
+            config.security_config.max_depth = max_depth;
+            let issues = find_tainted_data(&program, &config, &interner, 1);
+            assert_eq!(issues.len(), count, "{max_depth} steps");
+        }
+    }
+
+    /// The distances have 8 bits, and a search has at most 255 steps. A chain of 255 edges needs all
+    /// of them, and each one of its steps. One more edge is too many, and nothing may wrap there.
+    #[test]
+    fn a_chain_is_found_up_to_the_largest_number_of_steps() {
+        for edges in [254, 255, 256] {
+            let mut interner = Interner::default();
+            let pos = position(&mut interner);
+            let mut graph = taint_graph();
+            let header = vec![SourceType::UriRequestHeader];
+            let source = add_source(&mut graph, "source", header, pos);
+            let mut last = source.id.clone();
+            for step in 1..edges {
+                let next = vertex(&mut graph, DataFlowNodeId::String(format!("v{step}")), pos);
+                edge(&mut graph, &last, &next);
+                last = next;
+            }
+            let sink = add_sink(&mut graph, "sink", SinkType::Sql, pos);
+            edge(&mut graph, &last, &sink);
+            let mut config = Config::new("project".into(), FxHashSet::default());
+            for max_depth in [253, 254, 255] {
+                config.security_config.max_depth = max_depth;
+                // These compare with the reference search.
+                for (prune, threads) in [(true, 1), (true, 3), (false, 1)] {
+                    let sources = [source.clone()];
+                    let issues = search(&sources, &graph, &config, &interner, true, prune, threads);
+                    let count = usize::from(edges <= u32::from(max_depth));
+                    assert_eq!(issues.len(), count, "{edges} edges, {max_depth} steps");
+                    let steps = issues
+                        .iter()
+                        .map(|issue| issue.description.matches("-->").count());
+                    assert!(steps.into_iter().all(|steps| steps == edges as usize));
+                }
+                let issues =
+                    find_tainted_data(&ProgramGraph::from(graph.clone()), &config, &interner, 3);
+                assert_eq!(issues, expected_findings(&graph, &config, &interner));
+            }
+        }
     }
 
     #[test]
