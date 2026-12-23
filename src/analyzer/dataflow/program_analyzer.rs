@@ -55,15 +55,22 @@ fn find_paths(
     info!(" - initial sinks count:   {}", graph.all_sinks().count());
 
     let uri_prefix_functions = uri_prefix::resolve(&program.uri_prefix_returns);
-    let mut issues = Search::new(
-        &graph,
-        uri_prefix_functions,
-        config,
-        interner,
-        &workers,
-        match_sinks,
-    )
-    .run(&sources);
+    let search = || {
+        let functions = uri_prefix_functions.clone();
+        Search::new(&graph, functions, config, interner, &workers, match_sinks)
+    };
+    let mut issues = search().run(&sources);
+    #[cfg(any(test, debug_assertions))]
+    {
+        let mut all_states = search();
+        all_states.leave_out_far_states = false;
+        let expected = all_states.run(&sources);
+        assert_eq!(issues, expected, "the search left out a state that reports");
+        info!(
+            " - the search of all states has the same {} findings",
+            expected.len()
+        );
+    }
 
     // Keep independent source findings at the same sink stable in reports and snapshots.
     issues.sort_by(|a, b| {
